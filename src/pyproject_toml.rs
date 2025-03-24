@@ -1,12 +1,16 @@
 //! A pyproject.toml as specified in PEP 517
 
+use crate::auditwheel::AuditWheelMode;
 use crate::PlatformTag;
 use anyhow::{Context, Result};
 use fs_err as fs;
+use pep440_rs::Version;
+use pep508_rs::VersionOrUrl;
 use pyproject_toml::{BuildSystem, Project};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 /// The `[tool]` section of a pyproject.toml
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -18,6 +22,7 @@ pub struct Tool {
 
 #[derive(Copy, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 /// The target format for the include or exclude [GlobPattern].
 ///
 /// See [Formats].
@@ -30,6 +35,7 @@ pub enum Format {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 /// A single [Format] or multiple [Format] values for a [GlobPattern].
 pub enum Formats {
     /// A single [Format] value
@@ -51,6 +57,7 @@ impl Formats {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 /// A glob pattern for the include and exclude configuration.
 ///
 /// See [PyProjectToml::include] and [PyProject::exclude].
@@ -86,19 +93,58 @@ impl GlobPattern {
 /// Cargo compile target
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CargoTarget {
     /// Name as given in the `Cargo.toml` or generated from the file name
     pub name: String,
-    /// Kind of target ("bin", "lib")
-    pub kind: Option<String>,
+    /// Kind of target ("bin", "cdylib")
+    pub kind: Option<CargoCrateType>,
     // TODO: Add bindings option
     // Bridge model, which kind of bindings to use
     // pub bindings: Option<String>,
 }
 
+/// Supported cargo crate types
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum CargoCrateType {
+    /// Binary executable target
+    #[serde(rename = "bin")]
+    Bin,
+    /// Dynamic system library target
+    #[serde(rename = "cdylib")]
+    CDyLib,
+    /// Dynamic Rust library target
+    #[serde(rename = "dylib")]
+    DyLib,
+    /// Rust library
+    #[serde(rename = "lib")]
+    Lib,
+    /// Rust library for use as an intermediate target
+    #[serde(rename = "rlib")]
+    RLib,
+    /// Static library
+    #[serde(rename = "staticlib")]
+    StaticLib,
+}
+
+impl From<CargoCrateType> for cargo_metadata::CrateType {
+    fn from(value: CargoCrateType) -> Self {
+        match value {
+            CargoCrateType::Bin => cargo_metadata::CrateType::Bin,
+            CargoCrateType::CDyLib => cargo_metadata::CrateType::CDyLib,
+            CargoCrateType::DyLib => cargo_metadata::CrateType::DyLib,
+            CargoCrateType::Lib => cargo_metadata::CrateType::Lib,
+            CargoCrateType::RLib => cargo_metadata::CrateType::RLib,
+            CargoCrateType::StaticLib => cargo_metadata::CrateType::StaticLib,
+        }
+    }
+}
+
 /// Target configuration
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TargetConfig {
     /// macOS deployment target version
     #[serde(alias = "macosx-deployment-target")]
@@ -108,6 +154,7 @@ pub struct TargetConfig {
 /// Source distribution generator
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
 #[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum SdistGenerator {
     /// Use `cargo package --list`
     #[default]
@@ -119,6 +166,7 @@ pub enum SdistGenerator {
 /// The `[tool.maturin]` section of a pyproject.toml
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ToolMaturin {
     // maturin specific options
     /// Module name, accepts setuptools style import name like `foo.bar`
@@ -132,6 +180,8 @@ pub struct ToolMaturin {
     /// Platform compatibility
     #[serde(alias = "manylinux")]
     pub compatibility: Option<PlatformTag>,
+    /// Audit wheel mode
+    pub auditwheel: Option<AuditWheelMode>,
     /// Skip audit wheel
     #[serde(default)]
     pub skip_auditwheel: bool,
@@ -244,6 +294,13 @@ impl PyProjectToml {
         self.maturin()?.compatibility
     }
 
+    /// Returns the value of `[tool.maturin.auditwheel]` in pyproject.toml
+    pub fn auditwheel(&self) -> Option<AuditWheelMode> {
+        self.maturin()
+            .map(|maturin| maturin.auditwheel)
+            .unwrap_or_default()
+    }
+
     /// Returns the value of `[tool.maturin.skip-auditwheel]` in pyproject.toml
     pub fn skip_auditwheel(&self) -> bool {
         self.maturin()
@@ -298,30 +355,52 @@ impl PyProjectToml {
         self.maturin()?.manifest_path.as_deref()
     }
 
+    /// Warn about `build-system.requires` mismatching expectations.
+    ///
     /// Having a pyproject.toml without a version constraint is a bad idea
     /// because at some point we'll have to do breaking changes and then source
-    /// distributions would break
+    /// distributions would break.
     ///
-    /// Returns true if the pyproject.toml has the constraint
-    pub fn warn_missing_maturin_version(&self) -> bool {
+    /// The second problem we check for is the current maturin version not matching the constraint.
+    ///
+    /// Returns false if a warning was emitted.
+    pub fn warn_bad_maturin_version(&self) -> bool {
         let maturin = env!("CARGO_PKG_NAME");
-        if let Some(requires_maturin) = self
+        let current_major = env!("CARGO_PKG_VERSION_MAJOR").parse::<usize>().unwrap();
+        let self_version = Version::from_str(env!("CARGO_PKG_VERSION")).unwrap();
+        let requires_maturin = self
             .build_system
             .requires
             .iter()
-            .find(|x| x.name == maturin)
-        {
-            let current_major: usize = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap();
-            if requires_maturin.version_or_url.is_none() {
-                eprintln!(
-                    "⚠️  Warning: Please use {maturin} in pyproject.toml with a version constraint, \
-                    e.g. `requires = [\"{maturin}>={current}.0,<{next}.0\"]`. \
-                    This will become an error.",
-                    maturin = maturin,
-                    current = current_major,
-                    next = current_major + 1,
-                );
-                return false;
+            .find(|x| x.name.as_ref() == maturin);
+        if let Some(requires_maturin) = requires_maturin {
+            match requires_maturin.version_or_url.as_ref() {
+                Some(VersionOrUrl::VersionSpecifier(version_specifier)) => {
+                    if !version_specifier.contains(&self_version) {
+                        eprintln!(
+                            "⚠️  Warning: You specified {requires_maturin} in pyproject.toml under \
+                            `build-system.requires`, but the current {maturin} version is {version}",
+                            requires_maturin = requires_maturin,
+                            maturin = maturin,
+                            version = self_version,
+                        );
+                        return false;
+                    }
+                }
+                Some(VersionOrUrl::Url(_)) => {
+                    // We can't check this
+                }
+                None => {
+                    eprintln!(
+                        "⚠️  Warning: Please use {maturin} in pyproject.toml with a version constraint, \
+                        e.g. `requires = [\"{maturin}>={current}.0,<{next}.0\"]`. \
+                        This will become an error.",
+                        maturin = maturin,
+                        current = current_major,
+                        next = current_major + 1,
+                    );
+                    return false;
+                }
             }
         }
         true
@@ -333,11 +412,40 @@ impl PyProjectToml {
     /// Returns true if the pyproject.toml has `build-backend` set to `maturin`
     pub fn warn_missing_build_backend(&self) -> bool {
         let maturin = env!("CARGO_PKG_NAME");
-        if self.build_system.build_backend.as_deref() != Some(maturin) {
-            eprintln!(
-                "⚠️  Warning: `build-backend` in pyproject.toml is not set to `{maturin}`, \
-                    packaging tools such as pip will not use maturin to build this project."
-            );
+        if self.build_system.build_backend.as_deref() == Some(maturin) {
+            return true;
+        }
+
+        if std::env::var("MATURIN_NO_MISSING_BUILD_BACKEND_WARNING").is_ok() {
+            return false;
+        }
+
+        eprintln!(
+            "⚠️  Warning: `build-backend` in pyproject.toml is not set to `{maturin}`, \
+                packaging tools such as pip will not use maturin to build this project."
+        );
+        false
+    }
+
+    /// Having a pyproject.toml project table with neither `version` nor `dynamic = ['version']`
+    /// violates https://packaging.python.org/en/latest/specifications/pyproject-toml/#dynamic.
+    ///
+    /// Returns true if version information is specified correctly or no project table is present.
+    pub fn warn_invalid_version_info(&self) -> bool {
+        let Some(project) = &self.project else {
+            return true;
+        };
+        let has_static_version = project.version.is_some();
+        let has_dynamic_version = project
+            .dynamic
+            .as_ref()
+            .is_some_and(|d| d.iter().any(|s| s == "version"));
+        if has_static_version && has_dynamic_version {
+            eprintln!("⚠️  Warning: `project.dynamic` must not specify `version` when `project.version` is present in pyproject.toml");
+            return false;
+        }
+        if !has_static_version && !has_dynamic_version {
+            eprintln!("⚠️  Warning: `project.version` field is required in pyproject.toml unless it is present in the `project.dynamic` list");
             return false;
         }
         true
@@ -350,6 +458,7 @@ mod tests {
         pyproject_toml::{Format, Formats, GlobPattern, ToolMaturin},
         PyProjectToml,
     };
+    use expect_test::expect;
     use fs_err as fs;
     use indoc::indoc;
     use pretty_assertions::assert_eq;
@@ -420,7 +529,7 @@ mod tests {
     #[test]
     fn test_warn_missing_maturin_version() {
         let with_constraint = PyProjectToml::new("test-crates/pyo3-pure/pyproject.toml").unwrap();
-        assert!(with_constraint.warn_missing_maturin_version());
+        assert!(with_constraint.warn_bad_maturin_version());
         let without_constraint_dir = TempDir::new().unwrap();
         let pyproject_file = without_constraint_dir.path().join("pyproject.toml");
 
@@ -436,7 +545,83 @@ mod tests {
         )
         .unwrap();
         let without_constraint = PyProjectToml::new(pyproject_file).unwrap();
-        assert!(!without_constraint.warn_missing_maturin_version());
+        assert!(!without_constraint.warn_bad_maturin_version());
+    }
+
+    #[test]
+    fn test_warn_incorrect_maturin_version() {
+        let without_constraint_dir = TempDir::new().unwrap();
+        let pyproject_file = without_constraint_dir.path().join("pyproject.toml");
+
+        fs::write(
+            &pyproject_file,
+            r#"[build-system]
+            requires = ["maturin==0.0.1"]
+            build-backend = "maturin"
+
+            [tool.maturin]
+            manylinux = "2010"
+            "#,
+        )
+        .unwrap();
+        let without_constraint = PyProjectToml::new(pyproject_file).unwrap();
+        assert!(!without_constraint.warn_bad_maturin_version());
+    }
+
+    #[test]
+    fn test_warn_invalid_version_info_conflict() {
+        let conflict = toml::from_str::<PyProjectToml>(
+            r#"[build-system]
+            requires = ["maturin==1.0.0"]
+
+            [project]
+            name = "..."
+            version = "1.2.3"
+            dynamic = ['version']
+            "#,
+        )
+        .unwrap();
+        assert!(!conflict.warn_invalid_version_info());
+    }
+
+    #[test]
+    fn test_warn_invalid_version_info_missing() {
+        let missing = toml::from_str::<PyProjectToml>(
+            r#"[build-system]
+            requires = ["maturin==1.0.0"]
+
+            [project]
+            name = "..."
+            "#,
+        )
+        .unwrap();
+        assert!(!missing.warn_invalid_version_info());
+    }
+
+    #[test]
+    fn test_warn_invalid_version_info_ok() {
+        let static_ver = toml::from_str::<PyProjectToml>(
+            r#"[build-system]
+            requires = ["maturin==1.0.0"]
+
+            [project]
+            name = "..."
+            version = "1.2.3"
+            "#,
+        )
+        .unwrap();
+        assert!(static_ver.warn_invalid_version_info());
+        let dynamic_ver = toml::from_str::<PyProjectToml>(
+            r#"[build-system]
+            requires = ["maturin==1.0.0"]
+
+            [project]
+            name = "..."
+            dynamic = ['version']
+            "#,
+        )
+        .unwrap();
+        assert!(dynamic_ver.warn_invalid_version_info());
     }
 
     #[test]
@@ -501,7 +686,7 @@ mod tests {
             r#"[build-system]
             requires = [ "maturin>=0.14", "numpy", "wheel", "patchelf",]
             build-backend = "maturin"
-            
+
             [project]
             name = "..."
             license-files = [ "license.txt",]
@@ -521,16 +706,15 @@ mod tests {
         let outer_error = PyProjectToml::new(&pyproject_toml).unwrap_err();
         let inner_error = outer_error.source().unwrap();
 
-        assert_eq!(
-            inner_error.to_string(),
-            indoc!(
-                r#"TOML parse error at line 7, column 17
-                  |
-                7 | license-files = [ "license.txt",]
-                  |                 ^^^^^^^^^^^^^^^^^
-                wanted string or table
-                "#
-            )
-        );
+        let expected = expect![[r#"
+            TOML parse error at line 10, column 16
+               |
+            10 | dependencies = [ "packaging", "...",]
+               |                ^^^^^^^^^^^^^^^^^^^^^^
+            URL requirement must be preceded by a package name. Add the name of the package before the URL (e.g., `package_name @ /path/to/file`).
+            ...
+            ^^^
+        "#]];
+        expected.assert_eq(&inner_error.to_string());
     }
 }

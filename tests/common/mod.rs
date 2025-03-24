@@ -12,6 +12,12 @@ pub mod errors;
 pub mod integration;
 pub mod other;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestInstallBackend {
+    Pip,
+    Uv,
+}
+
 /// Check that the package is either not installed or works correctly
 pub fn check_installed(package: &Path, python: &Path) -> Result<()> {
     let path = if cfg!(windows) {
@@ -79,6 +85,7 @@ pub fn maybe_mock_cargo() {
 }
 
 /// Better error formatting
+#[track_caller]
 pub fn handle_result<T>(result: Result<T>) -> T {
     match result {
         Err(e) => {
@@ -99,6 +106,15 @@ pub fn get_python_implementation(python_interp: &Path) -> Result<String> {
     Ok(python_impl)
 }
 
+/// Get the current tested Python implementation
+pub fn test_python_implementation() -> Result<String> {
+    let python = test_python_path().map(PathBuf::from).unwrap_or_else(|| {
+        let target = Target::from_target_triple(None).unwrap();
+        target.get_python()
+    });
+    get_python_implementation(&python)
+}
+
 /// Create virtualenv
 pub fn create_virtualenv(name: &str, python_interp: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
     let interp = python_interp.or_else(|| test_python_path().map(PathBuf::from));
@@ -110,18 +126,34 @@ pub fn create_virtualenv(name: &str, python_interp: Option<PathBuf>) -> Result<(
         Ok(python_impl) => format!("{name}-{python_impl}"),
         Err(_) => name.to_string(),
     };
+
+    let venv_dir = create_named_virtualenv(&venv_name, interp)?;
+
+    let target = Target::from_target_triple(None)?;
+    let python = target.get_venv_python(&venv_dir);
+    Ok((venv_dir, python))
+}
+
+pub fn create_named_virtualenv(venv_name: &str, interp: Option<PathBuf>) -> Result<PathBuf> {
     let venv_dir = PathBuf::from("test-crates")
         .normalize()?
         .into_path_buf()
         .join("venvs")
         .join(venv_name);
-    let target = Target::from_target_triple(None)?;
 
     if venv_dir.is_dir() {
         fs::remove_dir_all(&venv_dir)?;
     }
 
-    let mut cmd = Command::new("virtualenv");
+    let mut cmd = {
+        if let Ok(uv) = which::which("uv") {
+            let mut cmd = Command::new(uv);
+            cmd.args(["venv", "--seed"]);
+            cmd
+        } else {
+            Command::new("virtualenv")
+        }
+    };
     if let Some(interp) = interp {
         cmd.arg("-p").arg(interp);
     }
@@ -138,9 +170,7 @@ pub fn create_virtualenv(name: &str, python_interp: Option<PathBuf>) -> Result<(
             str::from_utf8(&output.stderr)?
         );
     }
-
-    let python = target.get_venv_python(&venv_dir);
-    Ok((venv_dir, python))
+    Ok(venv_dir)
 }
 
 /// Creates conda environments
@@ -170,6 +200,14 @@ pub fn create_conda_env(name: &str, major: usize, minor: usize) -> Result<(PathB
         .arg("--json")
         .output()
         .expect("Conda not available.");
+    if !output.status.success() {
+        panic!(
+            "Failed to create conda environment: {}\n---stdout:\n{}---stderr:\n{}",
+            output.status,
+            str::from_utf8(&output.stdout)?,
+            str::from_utf8(&output.stderr)?
+        );
+    }
     let result: CondaCreateResult = serde_json::from_slice(&output.stdout)?;
     if !result.success {
         bail!("Failed to create conda environment {}.", name);

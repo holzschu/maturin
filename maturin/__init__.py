@@ -8,6 +8,7 @@ On windows, apparently pip's subprocess handling sets stdout to some windows enc
 even though the terminal supports utf8. Writing directly to the binary stdout buffer avoids encoding errors due to
 maturin's emojis.
 """
+
 from __future__ import annotations
 
 import os
@@ -18,7 +19,7 @@ import struct
 import subprocess
 import sys
 from subprocess import SubprocessError
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, List, Optional
 
 try:
     import tomllib
@@ -32,16 +33,10 @@ def get_config() -> Dict[str, str]:
     return pyproject_toml.get("tool", {}).get("maturin", {})
 
 
-def get_maturin_pep517_args(
-    config_settings: Mapping[str, Any] | None = None
-) -> list[str]:
+def get_maturin_pep517_args(config_settings: Optional[Mapping[str, Any]] = None) -> List[str]:
     build_args = config_settings.get("build-args") if config_settings else None
     if build_args is None:
         env_args = os.getenv("MATURIN_PEP517_ARGS", "")
-        if env_args:
-            print(
-                f"'MATURIN_PEP517_ARGS' is deprecated, use `--config-settings build-args='{env_args}'` instead."
-            )
         args = shlex.split(env_args)
     elif isinstance(build_args, str):
         args = shlex.split(build_args)
@@ -50,7 +45,18 @@ def get_maturin_pep517_args(
     return args
 
 
-def _additional_pep517_args() -> list[str]:
+def _get_sys_executable() -> str:
+    executable = sys.executable
+    if os.getenv("MATURIN_PEP517_USE_BASE_PYTHON") in {"1", "true"}:
+        # Use the base interpreter path when running inside a venv to avoid recompilation
+        # when switching between venvs
+        base_executable = getattr(sys, "_base_executable")
+        if base_executable and os.path.exists(base_executable):
+            executable = os.path.realpath(base_executable)
+    return executable
+
+
+def _additional_pep517_args() -> List[str]:
     # Support building for 32-bit Python on x64 Windows
     if platform.system().lower() == "windows" and platform.machine().lower() == "amd64":
         pointer_width = struct.calcsize("P") * 8
@@ -62,28 +68,32 @@ def _additional_pep517_args() -> list[str]:
 # noinspection PyUnusedLocal
 def _build_wheel(
     wheel_directory: str,
-    config_settings: Mapping[str, Any] | None = None,
-    metadata_directory: str | None = None,
+    config_settings: Optional[Mapping[str, Any]] = None,
+    metadata_directory: Optional[str] = None,
     editable: bool = False,
 ) -> str:
     # PEP 517 specifies that only `sys.executable` points to the correct
     # python interpreter
-    command = [
+    base_command = [
         "maturin",
         "pep517",
         "build-wheel",
         "-i",
-        sys.executable,
-        "--compatibility",
-        "off",
+        _get_sys_executable(),
     ]
-    command.extend(_additional_pep517_args())
+    options = _additional_pep517_args()
     if editable:
-        command.append("--editable")
+        options.append("--editable")
 
     pep517_args = get_maturin_pep517_args(config_settings)
     if pep517_args:
-        command.extend(pep517_args)
+        options.extend(pep517_args)
+
+    if "--compatibility" not in options and "--manylinux" not in options:
+        # default to off if not otherwise specified
+        options = ["--compatibility", "off", *options]
+
+    command = [*base_command, *options]
 
     print("Running `{}`".format(" ".join(command)))
     sys.stdout.flush()
@@ -91,9 +101,7 @@ def _build_wheel(
     sys.stdout.buffer.write(result.stdout)
     sys.stdout.flush()
     if result.returncode != 0:
-        sys.stderr.write(
-            f"Error: command {command} returned non-zero exit status {result.returncode}\n"
-        )
+        sys.stderr.write(f"Error: command {command} returned non-zero exit status {result.returncode}\n")
         sys.exit(1)
     output = result.stdout.decode(errors="replace")
     wheel_path = output.strip().splitlines()[-1]
@@ -105,16 +113,14 @@ def _build_wheel(
 # noinspection PyUnusedLocal
 def build_wheel(
     wheel_directory: str,
-    config_settings: Mapping[str, Any] | None = None,
-    metadata_directory: str | None = None,
+    config_settings: Optional[Mapping[str, Any]] = None,
+    metadata_directory: Optional[str] = None,
 ) -> str:
     return _build_wheel(wheel_directory, config_settings, metadata_directory)
 
 
 # noinspection PyUnusedLocal
-def build_sdist(
-    sdist_directory: str, config_settings: Mapping[str, Any] | None = None
-) -> str:
+def build_sdist(sdist_directory: str, config_settings: Optional[Mapping[str, Any]] = None) -> str:
     command = ["maturin", "pep517", "write-sdist", "--sdist-directory", sdist_directory]
 
     print("Running `{}`".format(" ".join(command)))
@@ -123,18 +129,14 @@ def build_sdist(
     sys.stdout.buffer.write(result.stdout)
     sys.stdout.flush()
     if result.returncode != 0:
-        sys.stderr.write(
-            f"Error: command {command} returned non-zero exit status {result.returncode}\n"
-        )
+        sys.stderr.write(f"Error: command {command} returned non-zero exit status {result.returncode}\n")
         sys.exit(1)
     output = result.stdout.decode(errors="replace")
     return output.strip().splitlines()[-1]
 
 
 # noinspection PyUnusedLocal
-def get_requires_for_build_wheel(
-    config_settings: Mapping[str, Any] | None = None
-) -> list[str]:
+def get_requires_for_build_wheel(config_settings: Optional[Mapping[str, Any]] = None) -> List[str]:
     if get_config().get("bindings") == "cffi":
         return ["cffi"]
     else:
@@ -144,12 +146,10 @@ def get_requires_for_build_wheel(
 # noinspection PyUnusedLocal
 def build_editable(
     wheel_directory: str,
-    config_settings: Mapping[str, Any] | None = None,
-    metadata_directory: str | None = None,
+    config_settings: Optional[Mapping[str, Any]] = None,
+    metadata_directory: Optional[str] = None,
 ) -> str:
-    return _build_wheel(
-        wheel_directory, config_settings, metadata_directory, editable=True
-    )
+    return _build_wheel(wheel_directory, config_settings, metadata_directory, editable=True)
 
 
 # Requirements to build an editable are the same as for a wheel
@@ -157,22 +157,18 @@ get_requires_for_build_editable = get_requires_for_build_wheel
 
 
 # noinspection PyUnusedLocal
-def get_requires_for_build_sdist(
-    config_settings: Mapping[str, Any] | None = None
-) -> list:
+def get_requires_for_build_sdist(config_settings: Optional[Mapping[str, Any]] = None) -> List[str]:
     return []
 
 
 # noinspection PyUnusedLocal
 def prepare_metadata_for_build_wheel(
-    metadata_directory: str, config_settings: Mapping[str, Any] | None = None
+    metadata_directory: str, config_settings: Optional[Mapping[str, Any]] = None
 ) -> str:
     print("Checking for Rust toolchain....")
     is_cargo_installed = False
     try:
-        output = subprocess.check_output(["cargo", "--version"]).decode(
-            "utf-8", "ignore"
-        )
+        output = subprocess.check_output(["cargo", "--version"]).decode("utf-8", "ignore")
         if "cargo" in output:
             is_cargo_installed = True
     except (FileNotFoundError, SubprocessError):
@@ -195,7 +191,7 @@ def prepare_metadata_for_build_wheel(
         # PEP 517 specifies that only `sys.executable` points to the correct
         # python interpreter
         "--interpreter",
-        sys.executable,
+        _get_sys_executable(),
     ]
     command.extend(_additional_pep517_args())
     pep517_args = get_maturin_pep517_args(config_settings)

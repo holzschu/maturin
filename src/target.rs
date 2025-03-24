@@ -1,4 +1,6 @@
 use crate::cross_compile::is_cross_compiling;
+use crate::python_interpreter::InterpreterKind;
+use crate::python_interpreter::InterpreterKind::{CPython, GraalPy, PyPy};
 use crate::PlatformTag;
 use anyhow::{anyhow, bail, format_err, Result};
 use platform_info::*;
@@ -8,6 +10,7 @@ use std::env;
 use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::str;
 use target_lexicon::{Architecture, Environment, Triple};
 use tracing::error;
@@ -31,6 +34,8 @@ pub enum Os {
     Haiku,
     Emscripten,
     Wasi,
+    Aix,
+    Hurd,
 }
 
 impl fmt::Display for Os {
@@ -49,6 +54,8 @@ impl fmt::Display for Os {
             Os::Haiku => write!(f, "Haiku"),
             Os::Emscripten => write!(f, "Emscripten"),
             Os::Wasi => write!(f, "Wasi"),
+            Os::Aix => write!(f, "AIX"),
+            Os::Hurd => write!(f, "Hurd"),
         }
     }
 }
@@ -58,6 +65,7 @@ impl fmt::Display for Os {
 #[serde(rename_all = "lowercase")]
 pub enum Arch {
     Aarch64,
+    Armv5teL,
     Armv6L,
     Armv7L,
     #[serde(alias = "ppc")]
@@ -71,12 +79,14 @@ pub enum Arch {
     X86_64,
     S390X,
     Wasm32,
+    Riscv32,
     Riscv64,
     Mips64el,
     Mips64,
     Mipsel,
     Mips,
     Sparc64,
+    Sparcv9,
     LoongArch64,
 }
 
@@ -84,6 +94,7 @@ impl fmt::Display for Arch {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
             Arch::Aarch64 => write!(f, "aarch64"),
+            Arch::Armv5teL => write!(f, "armv5tel"),
             Arch::Armv6L => write!(f, "armv6l"),
             Arch::Armv7L => write!(f, "armv7l"),
             Arch::Powerpc => write!(f, "ppc"),
@@ -93,12 +104,14 @@ impl fmt::Display for Arch {
             Arch::X86_64 => write!(f, "x86_64"),
             Arch::S390X => write!(f, "s390x"),
             Arch::Wasm32 => write!(f, "wasm32"),
+            Arch::Riscv32 => write!(f, "riscv32"),
             Arch::Riscv64 => write!(f, "riscv64"),
             Arch::Mips64el => write!(f, "mips64el"),
             Arch::Mips64 => write!(f, "mips64"),
             Arch::Mipsel => write!(f, "mipsel"),
             Arch::Mips => write!(f, "mips"),
             Arch::Sparc64 => write!(f, "sparc64"),
+            Arch::Sparcv9 => write!(f, "sparcv9"),
             Arch::LoongArch64 => write!(f, "loongarch64"),
         }
     }
@@ -113,14 +126,15 @@ impl Arch {
         // MACHINE_ARCH	vs MACHINE_CPUARCH vs MACHINE section
         match self {
             Arch::Aarch64 => "arm64",
-            Arch::Armv6L | Arch::Armv7L => "arm",
+            Arch::Armv5teL | Arch::Armv6L | Arch::Armv7L => "arm",
             Arch::Powerpc | Arch::Powerpc64Le | Arch::Powerpc64 => "powerpc",
             Arch::X86 => "i386",
             Arch::X86_64 => "amd64",
-            Arch::Riscv64 => "riscv",
+            Arch::Riscv32 | Arch::Riscv64 => "riscv",
             Arch::Mips64el | Arch::Mips64 | Arch::Mipsel | Arch::Mips => "mips",
             // sparc64 is unsupported since FreeBSD 13.0
             Arch::Sparc64 => "sparc64",
+            Arch::Sparcv9 => "sparcv9",
             Arch::Wasm32 => "wasm32",
             Arch::S390X => "s390x",
             Arch::LoongArch64 => "loongarch64",
@@ -133,6 +147,7 @@ fn get_supported_architectures(os: &Os) -> Vec<Arch> {
     match os {
         Os::Linux => vec![
             Arch::Aarch64,
+            Arch::Armv5teL,
             Arch::Armv6L,
             Arch::Armv7L,
             Arch::Powerpc,
@@ -141,6 +156,7 @@ fn get_supported_architectures(os: &Os) -> Vec<Arch> {
             Arch::S390X,
             Arch::X86,
             Arch::X86_64,
+            Arch::Riscv32,
             Arch::Riscv64,
             Arch::Mips64el,
             Arch::Mips64,
@@ -151,7 +167,7 @@ fn get_supported_architectures(os: &Os) -> Vec<Arch> {
         ],
         Os::Windows => vec![Arch::X86, Arch::X86_64, Arch::Aarch64],
         Os::Macos => vec![Arch::Aarch64, Arch::X86_64],
-        Os::Ios => vec![Arch::Aarch64],
+        Os::Ios => vec![Arch::Aarch64, Arch::X86_64],
         Os::FreeBsd | Os::NetBsd => vec![
             Arch::Aarch64,
             Arch::Armv6L,
@@ -161,6 +177,7 @@ fn get_supported_architectures(os: &Os) -> Vec<Arch> {
             Arch::Powerpc64Le,
             Arch::X86,
             Arch::X86_64,
+            Arch::Riscv32,
             Arch::Riscv64,
             Arch::Mips64el,
             Arch::Mipsel,
@@ -174,14 +191,17 @@ fn get_supported_architectures(os: &Os) -> Vec<Arch> {
             Arch::Powerpc,
             Arch::Powerpc64,
             Arch::Powerpc64Le,
+            Arch::Riscv32,
             Arch::Riscv64,
             Arch::Sparc64,
         ],
         Os::Dragonfly => vec![Arch::X86_64],
         Os::Illumos => vec![Arch::X86_64],
         Os::Haiku => vec![Arch::X86_64],
-        Os::Solaris => vec![Arch::X86_64, Arch::Sparc64],
+        Os::Solaris => vec![Arch::X86_64, Arch::Sparc64, Arch::Sparcv9],
         Os::Emscripten | Os::Wasi => vec![Arch::Wasm32],
+        Os::Aix => vec![Arch::Powerpc64],
+        Os::Hurd => vec![Arch::X86, Arch::X86_64],
     }
 }
 
@@ -232,8 +252,8 @@ impl Target {
         let os = match platform.operating_system {
             OperatingSystem::Linux => Os::Linux,
             OperatingSystem::Windows => Os::Windows,
-            OperatingSystem::MacOSX { .. } | OperatingSystem::Darwin => Os::Macos,
-            OperatingSystem::Ios => Os::Ios,
+            OperatingSystem::MacOSX(_) | OperatingSystem::Darwin(_) => Os::Macos,
+            OperatingSystem::IOS(_) => Os::Ios,
             OperatingSystem::Netbsd => Os::NetBsd,
             OperatingSystem::Freebsd => Os::FreeBsd,
             OperatingSystem::Openbsd => Os::OpenBsd,
@@ -242,7 +262,9 @@ impl Target {
             OperatingSystem::Illumos => Os::Illumos,
             OperatingSystem::Haiku => Os::Haiku,
             OperatingSystem::Emscripten => Os::Emscripten,
-            OperatingSystem::Wasi => Os::Wasi,
+            OperatingSystem::Wasi | OperatingSystem::WasiP1 | OperatingSystem::WasiP2 => Os::Wasi,
+            OperatingSystem::Aix => Os::Aix,
+            OperatingSystem::Hurd => Os::Hurd,
             unsupported => bail!("The operating system {:?} is not supported", unsupported),
         };
 
@@ -250,8 +272,10 @@ impl Target {
             Architecture::X86_64 | Architecture::X86_64h => Arch::X86_64,
             Architecture::X86_32(_) => Arch::X86,
             Architecture::Arm(arm_arch) => match arm_arch {
+                ArmArchitecture::Armv5te => Arch::Armv5teL,
                 ArmArchitecture::Arm | ArmArchitecture::Armv6 => Arch::Armv6L,
-                _ => Arch::Armv7L,
+                ArmArchitecture::Armv7 => Arch::Armv7L,
+                _ => bail!("The architecture {} is not supported", arm_arch),
             },
             Architecture::Aarch64(_) => Arch::Aarch64,
             Architecture::Powerpc => Arch::Powerpc,
@@ -259,6 +283,7 @@ impl Target {
             Architecture::Powerpc64le => Arch::Powerpc64Le,
             Architecture::S390x => Arch::S390X,
             Architecture::Wasm32 => Arch::Wasm32,
+            Architecture::Riscv32(_) => Arch::Riscv32,
             Architecture::Riscv64(_) => Arch::Riscv64,
             Architecture::Mips64(mips64_arch) => match mips64_arch {
                 Mips64Architecture::Mips64el => Arch::Mips64el,
@@ -271,6 +296,7 @@ impl Target {
                 _ => bail!("The architecture {} is not supported", mips32_arch),
             },
             Architecture::Sparc64 => Arch::Sparc64,
+            Architecture::Sparcv9 => Arch::Sparcv9,
             Architecture::LoongArch64 => Arch::LoongArch64,
             unsupported => bail!("The architecture {} is not supported", unsupported),
         };
@@ -338,6 +364,7 @@ impl Target {
     pub fn get_python_arch(&self) -> &str {
         match self.arch {
             Arch::Aarch64 => "aarch64",
+            Arch::Armv5teL => "armv5tel",
             Arch::Armv6L => "armv6l",
             Arch::Armv7L => "armv7l",
             Arch::Powerpc => "ppc",
@@ -347,12 +374,55 @@ impl Target {
             Arch::X86_64 => "x86_64",
             Arch::S390X => "s390x",
             Arch::Wasm32 => "wasm32",
+            Arch::Riscv32 => "riscv32",
             Arch::Riscv64 => "riscv64",
             // It's kinda surprising that Python doesn't include the `el` suffix
             Arch::Mips64el | Arch::Mips64 => "mips64",
             Arch::Mipsel | Arch::Mips => "mips",
             Arch::Sparc64 => "sparc64",
+            Arch::Sparcv9 => "sparcv9",
             Arch::LoongArch64 => "loongarch64",
+        }
+    }
+
+    /// Returns the extension architecture name python uses in `ext_suffix` for this architecture.
+    pub fn get_python_ext_arch(&self, python_impl: InterpreterKind) -> &str {
+        if matches!(
+            self.target_arch(),
+            Arch::Armv5teL | Arch::Armv6L | Arch::Armv7L
+        ) {
+            "arm"
+        } else if matches!(self.target_arch(), Arch::Powerpc64Le)
+            && python_impl == InterpreterKind::PyPy
+        {
+            "ppc_64"
+        } else if matches!(self.target_arch(), Arch::X86) && python_impl == InterpreterKind::PyPy {
+            "x86"
+        } else if matches!(self.target_arch(), Arch::Powerpc) {
+            "powerpc"
+        } else {
+            self.get_python_arch()
+        }
+    }
+
+    /// Returns the environment python uses in `ext_suffix` for this architecture.
+    pub fn get_python_target_env(
+        &self,
+        python_impl: InterpreterKind,
+        python_version: (usize, usize),
+    ) -> String {
+        match python_impl {
+            CPython => {
+                // For musl handling see https://github.com/pypa/auditwheel/issues/349
+                if matches!(self.target_arch(), Arch::Mips64 | Arch::Mips64el) && self.is_linux() {
+                    "gnuabi64".to_string()
+                } else if python_version >= (3, 11) {
+                    self.target_env().to_string()
+                } else {
+                    self.target_env().to_string().replace("musl", "gnu")
+                }
+            }
+            PyPy | GraalPy => "gnu".to_string(),
         }
     }
 
@@ -373,6 +443,8 @@ impl Target {
             Os::Emscripten => "emscripten",
             // This isn't real, there's no sys.platform here
             Os::Wasi => "wasi",
+            Os::Aix => "aix",
+            Os::Hurd => "gnu",
         }
     }
 
@@ -391,16 +463,19 @@ impl Target {
                     PlatformTag::manylinux2010()
                 }
             }
-            Arch::Armv6L
+            Arch::Riscv64 => PlatformTag::Manylinux { x: 2, y: 31 },
+            Arch::LoongArch64 => PlatformTag::Manylinux { x: 2, y: 36 },
+            Arch::Armv5teL
+            | Arch::Armv6L
             | Arch::Wasm32
-            | Arch::Riscv64
+            | Arch::Riscv32
             | Arch::Mips64el
             | Arch::Mips64
             | Arch::Mipsel
             | Arch::Mips
             | Arch::Powerpc
             | Arch::Sparc64
-            | Arch::LoongArch64 => PlatformTag::Linux,
+            | Arch::Sparcv9 => PlatformTag::Linux,
         }
     }
 
@@ -416,13 +491,16 @@ impl Target {
             | Arch::Mips64el
             | Arch::Mips64
             | Arch::Sparc64
+            | Arch::Sparcv9
             | Arch::LoongArch64 => 64,
-            Arch::Armv6L
+            Arch::Armv5teL
+            | Arch::Armv6L
             | Arch::Armv7L
             | Arch::X86
             | Arch::Wasm32
             | Arch::Mipsel
             | Arch::Mips
+            | Arch::Riscv32
             | Arch::Powerpc => 32,
         }
     }
@@ -454,7 +532,9 @@ impl Target {
             | Os::Illumos
             | Os::Haiku
             | Os::Emscripten
-            | Os::Wasi => true,
+            | Os::Wasi
+            | Os::Aix
+            | Os::Hurd => true,
         }
     }
 
@@ -528,6 +608,18 @@ impl Target {
     #[inline]
     pub fn is_wasi(&self) -> bool {
         self.os == Os::Wasi
+    }
+
+    /// Returns true if we're building a binary for GNU/Hurd
+    #[inline]
+    pub fn is_hurd(&self) -> bool {
+        self.os == Os::Hurd
+    }
+
+    /// Returns true if we're building a binary for AIX
+    #[inline]
+    pub fn is_aix(&self) -> bool {
+        self.os == Os::Aix
     }
 
     /// Returns true if the current platform's target env is Musl
@@ -608,4 +700,25 @@ fn rustc_version_meta() -> Result<VersionMeta> {
         err => anyhow!(err).context("Failed to run rustc to get the host target"),
     })?;
     Ok(meta)
+}
+
+pub(crate) fn detect_arch_from_python(python: &PathBuf, target: &Target) -> Option<String> {
+    match Command::new(python)
+        .arg("-c")
+        .arg("import sysconfig; print(sysconfig.get_platform(), end='')")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let platform = String::from_utf8_lossy(&output.stdout);
+            if platform.contains("macos") {
+                if platform.contains("x86_64") && target.target_arch() != Arch::X86_64 {
+                    return Some("x86_64-apple-darwin".to_string());
+                } else if platform.contains("arm64") && target.target_arch() != Arch::Aarch64 {
+                    return Some("aarch64-apple-darwin".to_string());
+                }
+            }
+        }
+        _ => eprintln!("⚠️  Warning: Failed to determine python platform"),
+    }
+    None
 }

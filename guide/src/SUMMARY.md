@@ -11,7 +11,8 @@
 - [Python Metadata](./metadata.md)
 - [Configuration](./config.md)
 - [Environment Variables](./environment-variables.md)
-- [Local Development](./develop.md)
+- [Local Development](./local_development.md)
+  - [Import Hook](./import_hook.md)
 - [Distribution](./distribution.md)
 - [Sphinx Integration](./sphinx.md)
 

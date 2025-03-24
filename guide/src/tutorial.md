@@ -33,12 +33,12 @@ name = "guessing_game"
 crate-type = ["cdylib"]
 
 [dependencies]
-rand = "0.8.4"
+rand = "0.9.0"
 
 [dependencies.pyo3]
-version = "0.18.0"
-# "abi3-py37" tells pyo3 (and maturin) to build using the stable ABI with minimum Python version 3.7
-features = ["abi3-py37"]
+version = "0.24.0"
+# "abi3-py38" tells pyo3 (and maturin) to build using the stable ABI with minimum Python version 3.8
+features = ["abi3-py38"]
 ```
 
 Add a `pyproject.toml` to configure [PEP 518](https://peps.python.org/pep-0518/) build system requirements
@@ -71,12 +71,12 @@ Options:
       --name <NAME>          Set the resulting package name, defaults to the directory name
       --mixed                Use mixed Rust/Python project layout
       --src                  Use Python first src layout for mixed Rust/Python project
-  -b, --bindings <BINDINGS>  Which kind of bindings to use [possible values: pyo3, rust-cpython, cffi, uniffi, bin]
+  -b, --bindings <BINDINGS>  Which kind of bindings to use [possible values: pyo3, cffi, uniffi, bin]
   -h, --help                 Print help information
 ```
 
 The above process can be achieved by running `maturin new -b pyo3 guessing_game`
-then edit `Cargo.toml` to add `abi3-py37` feature.
+then edit `Cargo.toml` to add `abi3-py38` feature.
 
 ## Install and configure maturin (in a virtual environment)
 
@@ -88,12 +88,12 @@ ferris@rustbox [~/src/rust/guessing-game] % python3 -m venv .venv
 ferris@rustbox [~/src/rust/guessing-game] % source .venv/bin/activate
 (.venv) ferris@rustbox [~/src/rust/guessing-game] % pip install -U pip maturin
 (.venv) ferris@rustbox [~/src/rust/guessing-game] % pip freeze
-maturin==0.14.0
+maturin==1.3.0
 tomli==2.0.1
 ```
 
 maturin is configured in `pyproject.toml` as introduced by [PEP
-518](https://www.python.org/dev/peps/pep-0518/).  This file lives in the root
+518](https://www.python.org/dev/peps/pep-0518/). This file lives in the root
 of your project tree:
 
 ```ignore
@@ -138,7 +138,7 @@ use std::io;
 fn guess_the_number() {
     println!("Guess the number!");
 
-    let secret_number = rand::thread_rng().gen_range(1..101);
+    let secret_number = rand::rng().random_range(1..101);
 
     loop {
         println!("Please input your guess.");
@@ -171,7 +171,7 @@ fn guess_the_number() {
 /// the `lib.name` setting in the `Cargo.toml`, else Python will not be able to
 /// import the module.
 #[pymodule]
-fn guessing_game(_py: Python, m: &PyModule) -> PyResult<()> {
+fn guessing_game(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(guess_the_number, m)?)?;
 
     Ok(())
@@ -180,6 +180,7 @@ fn guessing_game(_py: Python, m: &PyModule) -> PyResult<()> {
 
 Thanks to pyo3, there's very little difference between this and the example in
 The Rust Book. All we had to do was:
+
 1. Include the pyo3 prelude
 2. Add `#[pyfunction]` to our function
 3. Add the `#[pymodule]` block to expose the function as part of a Python module
@@ -189,7 +190,7 @@ pyo3. It can do a lot more!
 
 ## Build and install the module with `maturin develop`
 
-Note that *this is just a Rust project* at this point, and with few exceptions
+Note that _this is just a Rust project_ at this point, and with few exceptions
 you can build it as you'd expect using `cargo build`. maturin helps with this,
 however, adding some platform-specific build configuration and ultimately
 packaging the binary results as a wheel (a `.whl` file, which is an archive of
@@ -198,11 +199,13 @@ manager).
 
 So let's use maturin to build and install in our current environment.
 
+You can also compile a performance-optimized program by adding the `-r` or `--release` flag for speed testing.
+
 ```shell
 (.venv) ferris@rustbox [~/src/rust/guessing-game] % maturin develop
-🔗 Found pyo3 bindings with abi3 support for Python ≥ 3.7
+🔗 Found pyo3 bindings with abi3 support for Python ≥ 3.8
 🐍 Not using a specific python interpreter (With abi3, an interpreter is only required on windows)
-   Compiling pyo3-build-config v0.18.0
+   Compiling pyo3-build-config v0.23.1
    Compiling libc v0.2.119
    Compiling once_cell v1.10.0
    Compiling cfg-if v1.0.0
@@ -223,16 +226,17 @@ So let's use maturin to build and install in our current environment.
    Compiling rand_chacha v0.3.1
    Compiling rand v0.8.5
    Compiling quote v1.0.15
-   Compiling pyo3-ffi v0.18.0
-   Compiling pyo3 v0.18.0
-   Compiling pyo3-macros-backend v0.18.0
-   Compiling pyo3-macros v0.18.0
+   Compiling pyo3-ffi v0.23.1
+   Compiling pyo3 v0.23.1
+   Compiling pyo3-macros-backend v0.23.1
+   Compiling pyo3-macros v0.23.1
    Compiling guessing-game v0.1.0 (/Users/ferris/src/rust/guessing-game)
     Finished dev [unoptimized + debuginfo] target(s) in 13.31s
 ```
 
 Your `guessing_game` module should now be available in your current virtual
 environment. Go ahead and play a few games!
+
 ```shell
 (.venv) ferris@rustbox [~/src/rust/guessing-game] % python
 Python 3.9.6 (default, Aug 25 2021, 16:04:27)
@@ -276,16 +280,17 @@ wheels compatible with a wide range of Linux distros.
 
 ```shell
 (.venv) ferris@rustbox [~/src/rust/guessing-game] % maturin build
-🔗 Found pyo3 bindings with abi3 support for Python ≥ 3.7
+🔗 Found pyo3 bindings with abi3 support for Python ≥ 3.8
 🐍 Not using a specific python interpreter (With abi3, an interpreter is only required on windows)
     Finished dev [unoptimized + debuginfo] target(s) in 7.32s
-📦 Built wheel for abi3 Python ≥ 3.7 to /Users/ferris/src/rust/guessing-game/target/wheels/guessing_game-0.1.0-cp37-abi3-macosx_10_7_x86_64.whl
+📦 Built wheel for abi3 Python ≥ 3.8 to /Users/ferris/src/rust/guessing-game/target/wheels/guessing_game-0.1.0-cp37-abi3-macosx_10_7_x86_64.whl
 ```
 
 maturin can even publish wheels directly to [PyPI](https://pypi.org) with
 `maturin publish`!
 
 ## Summary
+
 Congratulations! You successfully created a Python module implemented entirely
 in Rust thanks to pyo3 and maturin.
 

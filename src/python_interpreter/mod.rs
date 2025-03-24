@@ -1,7 +1,7 @@
 pub use self::config::InterpreterConfig;
 use crate::auditwheel::PlatformTag;
 use crate::{BridgeModel, BuildContext, Target};
-use anyhow::{bail, format_err, Context, Result};
+use anyhow::{bail, ensure, format_err, Context, Result};
 use pep440_rs::{Version, VersionSpecifiers};
 use regex::Regex;
 use serde::Deserialize;
@@ -12,7 +12,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::{self, FromStr};
-use tracing::debug;
+use tracing::{debug, instrument};
 
 mod config;
 
@@ -20,9 +20,10 @@ mod config;
 /// version and abi as json through stdout
 const GET_INTERPRETER_METADATA: &str = include_str!("get_interpreter_metadata.py");
 pub const MINIMUM_PYTHON_MINOR: usize = 7;
+pub const MINIMUM_PYPY_MINOR: usize = 8;
 /// Be liberal here to include preview versions
-pub const MAXIMUM_PYTHON_MINOR: usize = 12;
-pub const MAXIMUM_PYPY_MINOR: usize = 10;
+pub const MAXIMUM_PYTHON_MINOR: usize = 13;
+pub const MAXIMUM_PYPY_MINOR: usize = 11;
 
 /// Identifies conditions where we do not want to build wheels
 fn windows_interpreter_no_build(
@@ -40,7 +41,7 @@ fn windows_interpreter_no_build(
 
     // From requires-python in pyproject.toml
     if let Some(requires_python) = requires_python {
-        if !requires_python.contains(&Version::from_release(vec![major, minor])) {
+        if !requires_python.contains(&Version::new([major as u64, minor as u64])) {
             return true;
         }
     }
@@ -95,9 +96,10 @@ fn windows_interpreter_no_build(
 /// platforms.
 fn find_all_windows(
     target: &Target,
-    min_python_minor: usize,
+    bridge: &BridgeModel,
     requires_python: Option<&VersionSpecifiers>,
 ) -> Result<Vec<String>> {
+    let min_python_minor = bridge.minimal_python_minor_version();
     let code = "import sys; print(sys.executable or '')";
     let mut interpreter = vec![];
     let mut versions_found = HashSet::new();
@@ -150,15 +152,20 @@ fn find_all_windows(
                     }
 
                     let executable = capture.get(6).unwrap().as_str();
-                    let version = format!("-{major}.{minor}-{pointer_width}");
-                    let output = Command::new(executable)
-                        .args(["-c", code])
-                        .output()
-                        .unwrap();
+                    let output = Command::new(executable).args(["-c", code]).output();
+                    let output = match output {
+                        Ok(output) => output,
+                        Err(err) => {
+                            eprintln!(
+                                "⚠️  Warning: failed to determine the path to python for `{executable}`: {err}"
+                            );
+                            continue;
+                        }
+                    };
                     let path = str::from_utf8(&output.stdout).unwrap().trim();
                     if !output.status.success() || path.trim().is_empty() {
                         eprintln!(
-                            "⚠️  Warning: couldn't determine the path to python for `py {version}`"
+                            "⚠️  Warning: couldn't determine the path to python for `{executable}`"
                         );
                         continue;
                     }
@@ -212,7 +219,7 @@ fn find_all_windows(
     }
 
     // Fallback to pythonX.Y for Microsoft Store versions
-    for minor in min_python_minor..=MAXIMUM_PYTHON_MINOR {
+    for minor in min_python_minor..=bridge.maximum_python_minor_version() {
         if !versions_found.contains(&(3, minor)) {
             let executable = format!("python3.{minor}.exe");
             if let Some(python_info) = windows_python_info(Path::new(&executable))? {
@@ -240,7 +247,13 @@ fn find_all_windows(
     Ok(interpreter)
 }
 
-fn windows_python_info(executable: &Path) -> Result<Option<InterpreterConfig>> {
+struct WindowsPythonInfo {
+    major: usize,
+    minor: usize,
+    pointer_width: Option<usize>,
+}
+
+fn windows_python_info(executable: &Path) -> Result<Option<WindowsPythonInfo>> {
     let python_info = Command::new(executable)
         .arg("-c")
         .arg("import sys; print(sys.version)")
@@ -271,12 +284,9 @@ fn windows_python_info(executable: &Path) -> Result<Option<InterpreterConfig>> {
         } else {
             32
         };
-        Ok(Some(InterpreterConfig {
+        Ok(Some(WindowsPythonInfo {
             major,
             minor,
-            interpreter_kind: InterpreterKind::CPython,
-            abiflags: String::new(),
-            ext_suffix: String::new(),
             pointer_width: Some(pointer_width),
         }))
     } else {
@@ -348,6 +358,7 @@ struct InterpreterMetadataMessage {
     // comes from `platform.system()`
     system: String,
     soabi: Option<String>,
+    gil_disabled: bool,
 }
 
 /// The location and version of an interpreter
@@ -418,21 +429,33 @@ fn fun_with_abiflags(
         Ok("".to_string())
     } else if message.system == "windows" {
         if matches!(message.abiflags.as_deref(), Some("") | None) {
-            Ok("".to_string())
+            // windows has a few annoying cases, but its abiflags in sysconfig always empty
+            // python <= 3.7 has "m"
+            if message.minor <= 7 {
+                Ok("m".to_string())
+            } else if message.gil_disabled {
+                ensure!(
+                    message.minor >= 13,
+                    "gil_disabled is only available in python 3.13+ ಠ_ಠ"
+                );
+                Ok("t".to_string())
+            } else {
+                Ok("".to_string())
+            }
         } else {
-            bail!("A python 3 interpreter on windows does not define abiflags in its sysconfig ಠ_ಠ")
+            bail!("A python 3 interpreter on Windows does not define abiflags in its sysconfig ಠ_ಠ")
         }
     } else if let Some(ref abiflags) = message.abiflags {
         if message.minor >= 8 {
             // for 3.8, "builds with and without pymalloc are ABI compatible" and the flag dropped
             Ok(abiflags.to_string())
         } else if (abiflags != "m") && (abiflags != "dm") {
-            bail!("A python 3 interpreter on linux or mac os must have 'm' or 'dm' as abiflags ಠ_ಠ")
+            bail!("A python 3 interpreter on Linux or macOS must have 'm' or 'dm' as abiflags ಠ_ಠ")
         } else {
             Ok(abiflags.to_string())
         }
     } else {
-        bail!("A python 3 interpreter on linux or mac os must define abiflags in its sysconfig ಠ_ಠ")
+        bail!("A python 3 interpreter on Linux or macOS must define abiflags in its sysconfig ಠ_ಠ")
     }
 }
 
@@ -443,7 +466,8 @@ impl PythonInterpreter {
             false
         } else {
             match self.interpreter_kind {
-                InterpreterKind::CPython => true,
+                // Free-threaded python does not have stable api support yet
+                InterpreterKind::CPython => !self.config.gil_disabled,
                 InterpreterKind::PyPy | InterpreterKind::GraalPy => false,
             }
         }
@@ -489,23 +513,13 @@ impl PythonInterpreter {
         } else {
             match self.interpreter_kind {
                 InterpreterKind::CPython => {
-                    if target.is_unix() {
-                        format!(
-                            "cp{major}{minor}-cp{major}{minor}{abiflags}-{platform}",
-                            major = self.major,
-                            minor = self.minor,
-                            abiflags = self.abiflags,
-                            platform = platform
-                        )
-                    } else {
-                        // On windows the abiflags are missing, but this seems to work
-                        format!(
-                            "cp{major}{minor}-none-{platform}",
-                            major = self.major,
-                            minor = self.minor,
-                            platform = platform
-                        )
-                    }
+                    format!(
+                        "cp{major}{minor}-cp{major}{minor}{abiflags}-{platform}",
+                        major = self.major,
+                        minor = self.minor,
+                        abiflags = self.abiflags,
+                        platform = platform
+                    )
                 }
                 InterpreterKind::PyPy => {
                     // pypy uses its version as part of the ABI, e.g.
@@ -520,18 +534,15 @@ impl PythonInterpreter {
                     )
                 }
                 InterpreterKind::GraalPy => {
-                    // GraalPy suffers from pypa/packaging#614, where
-                    // packaging misdetects it as a 32-bit implementation,
-                    // so GraalPy adds the correct platform itself, e.g.
-                    // graalpy 3.10 23.1 => numpy-1.23.5-graalpy310-graalpy231_310_native_x86_64_linux-linux_i686.whl
+                    // GraalPy like PyPy uses its version as part of the ABI
+                    // graalpy 3.10 23.1 => numpy-1.23.5-graalpy310-graalpy231_310_native-manylinux2014_x86_64.whl
                     format!(
-                        "graalpy{major}{minor}-{abi_tag}_{arch}_{os}-{os}_i686",
+                        "graalpy{major}{minor}-{abi_tag}-{platform}",
                         major = self.major,
                         minor = self.minor,
                         abi_tag = calculate_abi_tag(&self.ext_suffix)
                             .expect("GraalPy's syconfig didn't define a valid `EXT_SUFFIX` ಠ_ಠ"),
-                        os = target.get_python_os(),
-                        arch = target.get_python_arch(),
+                        platform = platform,
                     )
                 }
             }
@@ -571,12 +582,14 @@ impl PythonInterpreter {
 
     /// Checks whether the given command is a python interpreter and returns a
     /// [PythonInterpreter] if that is the case
+    #[instrument(skip_all, fields(executable = %executable.as_ref().display()))]
     pub fn check_executable(
         executable: impl AsRef<Path>,
         target: &Target,
         bridge: &BridgeModel,
     ) -> Result<Option<PythonInterpreter>> {
         let output = Command::new(executable.as_ref())
+            .env("PYTHONNOUSERSITE", "1")
             .args(["-c", GET_INTERPRETER_METADATA])
             .output();
 
@@ -621,7 +634,8 @@ impl PythonInterpreter {
                             cmd.arg("/c")
                                 .arg("py")
                                 .arg(format!("-{}-{}", ver, target.pointer_width()))
-                                .arg(metadata_py.path());
+                                .arg(metadata_py.path())
+                                .env("PYTHONNOUSERSITE", "1");
                             let output = cmd.output();
                             match output {
                                 Ok(output) if output.status.success() => output,
@@ -690,6 +704,7 @@ impl PythonInterpreter {
                     .ext_suffix
                     .context("syconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?,
                 pointer_width: None,
+                gil_disabled: message.gil_disabled,
             },
             executable,
             platform,
@@ -716,13 +731,23 @@ impl PythonInterpreter {
     pub fn find_by_target(
         target: &Target,
         requires_python: Option<&VersionSpecifiers>,
+        bridge: Option<&BridgeModel>,
     ) -> Vec<PythonInterpreter> {
+        let min_python_minor = bridge
+            .map(|bridge| bridge.minimal_python_minor_version())
+            .unwrap_or(MINIMUM_PYTHON_MINOR);
+        let min_pypy_minor = bridge
+            .map(|bridge| bridge.minimal_pypy_minor_version())
+            .unwrap_or(MINIMUM_PYPY_MINOR);
+        let supports_free_threaded = bridge
+            .map(|bridge| bridge.supports_free_threaded())
+            .unwrap_or(false);
         InterpreterConfig::lookup_target(target)
             .into_iter()
             .filter_map(|config| match requires_python {
                 Some(requires_python) => {
                     if requires_python
-                        .contains(&Version::from_release(vec![config.major, config.minor]))
+                        .contains(&Version::new([config.major as u64, config.minor as u64]))
                     {
                         Some(Self::from_config(config))
                     } else {
@@ -730,6 +755,30 @@ impl PythonInterpreter {
                     }
                 }
                 None => Some(Self::from_config(config)),
+            })
+            .filter_map(|config| match config.interpreter_kind {
+                InterpreterKind::CPython => {
+                    if config.minor >= min_python_minor {
+                        Some(config)
+                    } else {
+                        None
+                    }
+                }
+                InterpreterKind::PyPy => {
+                    if config.minor >= min_pypy_minor {
+                        Some(config)
+                    } else {
+                        None
+                    }
+                }
+                InterpreterKind::GraalPy => Some(config),
+            })
+            .filter_map(|config| {
+                if config.gil_disabled && !supports_free_threaded {
+                    None
+                } else {
+                    Some(config)
+                }
             })
             .collect()
     }
@@ -745,35 +794,29 @@ impl PythonInterpreter {
         bridge: &BridgeModel,
         requires_python: Option<&VersionSpecifiers>,
     ) -> Result<Vec<PythonInterpreter>> {
-        let min_python_minor = match bridge {
-            BridgeModel::Bindings(_, minor) | BridgeModel::Bin(Some((_, minor))) => *minor,
-            _ => MINIMUM_PYTHON_MINOR,
-        };
         let executables = if target.is_windows() {
-            find_all_windows(target, min_python_minor, requires_python)?
+            // TOFIX: add PyPy support to Windows
+            find_all_windows(target, bridge, requires_python)?
         } else {
-            let mut executables: Vec<String> = (min_python_minor..=MAXIMUM_PYTHON_MINOR)
+            let mut executables: Vec<String> = (bridge.minimal_python_minor_version()
+                ..=bridge.maximum_python_minor_version())
                 .filter(|minor| {
                     requires_python
                         .map(|requires_python| {
-                            requires_python.contains(&Version::from_release(vec![3, *minor]))
+                            requires_python.contains(&Version::new([3, *minor as u64]))
                         })
                         .unwrap_or(true)
                 })
                 .map(|minor| format!("python3.{minor}"))
                 .collect();
             // Also try to find PyPy for cffi and pyo3 bindings
-            if *bridge == BridgeModel::Cffi
-                || bridge.is_bindings("pyo3")
-                || bridge.is_bindings("pyo3-ffi")
-            {
+            if *bridge == BridgeModel::Cffi || bridge.is_pyo3() {
                 executables.extend(
-                    (min_python_minor..=MAXIMUM_PYPY_MINOR)
+                    (bridge.minimal_pypy_minor_version()..=bridge.maximum_pypy_minor_version())
                         .filter(|minor| {
                             requires_python
                                 .map(|requires_python| {
-                                    requires_python
-                                        .contains(&Version::from_release(vec![3, *minor]))
+                                    requires_python.contains(&Version::new([3, *minor as u64]))
                                 })
                                 .unwrap_or(true)
                         })
@@ -978,26 +1021,140 @@ fn calculate_abi_tag(ext_suffix: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::bridge::{PyO3, PyO3Crate};
+    use expect_test::expect;
+
     use super::*;
 
     #[test]
     fn test_find_interpreter_by_target() {
         let target =
             Target::from_target_triple(Some("x86_64-unknown-linux-gnu".to_string())).unwrap();
-        let pythons = PythonInterpreter::find_by_target(&target, None);
-        assert_eq!(pythons.len(), 10);
+        let pythons = PythonInterpreter::find_by_target(&target, None, None)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let expected = expect![[r#"
+            [
+                "CPython 3.7m",
+                "CPython 3.8",
+                "CPython 3.9",
+                "CPython 3.10",
+                "CPython 3.11",
+                "CPython 3.12",
+                "CPython 3.13",
+                "PyPy 3.8",
+                "PyPy 3.9",
+                "PyPy 3.10",
+                "PyPy 3.11",
+            ]
+        "#]];
+        expected.assert_debug_eq(&pythons);
+
+        // pyo3 0.23+ should find CPython 3.13t
+        let pythons = PythonInterpreter::find_by_target(
+            &target,
+            None,
+            Some(&BridgeModel::PyO3(PyO3 {
+                crate_name: PyO3Crate::PyO3,
+                version: semver::Version::new(0, 23, 0),
+                abi3: None,
+                metadata: None,
+            })),
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        let expected = expect![[r#"
+            [
+                "CPython 3.7m",
+                "CPython 3.8",
+                "CPython 3.9",
+                "CPython 3.10",
+                "CPython 3.11",
+                "CPython 3.12",
+                "CPython 3.13",
+                "CPython 3.13t",
+                "PyPy 3.9",
+                "PyPy 3.10",
+                "PyPy 3.11",
+            ]
+        "#]];
+        expected.assert_debug_eq(&pythons);
 
         let pythons = PythonInterpreter::find_by_target(
             &target,
-            Some(&VersionSpecifiers::from_str(">=3.7").unwrap()),
-        );
-        assert_eq!(pythons.len(), 10);
+            Some(&VersionSpecifiers::from_str(">=3.8").unwrap()),
+            None,
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        let expected = expect![[r#"
+            [
+                "CPython 3.8",
+                "CPython 3.9",
+                "CPython 3.10",
+                "CPython 3.11",
+                "CPython 3.12",
+                "CPython 3.13",
+                "PyPy 3.8",
+                "PyPy 3.9",
+                "PyPy 3.10",
+                "PyPy 3.11",
+            ]
+        "#]];
+        expected.assert_debug_eq(&pythons);
 
         let pythons = PythonInterpreter::find_by_target(
             &target,
             Some(&VersionSpecifiers::from_str(">=3.10").unwrap()),
-        );
-        assert_eq!(pythons.len(), 4);
+            None,
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        let expected = expect![[r#"
+            [
+                "CPython 3.10",
+                "CPython 3.11",
+                "CPython 3.12",
+                "CPython 3.13",
+                "PyPy 3.10",
+                "PyPy 3.11",
+            ]
+        "#]];
+        expected.assert_debug_eq(&pythons);
+
+        let pythons = PythonInterpreter::find_by_target(
+            &target,
+            Some(&VersionSpecifiers::from_str(">=3.8").unwrap()),
+            Some(&BridgeModel::PyO3(PyO3 {
+                crate_name: PyO3Crate::PyO3,
+                version: semver::Version::new(0, 23, 0),
+                abi3: None,
+                metadata: None,
+            })),
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        // should exclude PyPy < 3.9
+        let expected = expect![[r#"
+            [
+                "CPython 3.8",
+                "CPython 3.9",
+                "CPython 3.10",
+                "CPython 3.11",
+                "CPython 3.12",
+                "CPython 3.13",
+                "CPython 3.13t",
+                "PyPy 3.9",
+                "PyPy 3.10",
+                "PyPy 3.11",
+            ]
+        "#]];
+        expected.assert_debug_eq(&pythons);
     }
 
     #[test]
@@ -1006,6 +1163,7 @@ mod tests {
             (".cpython-37m-x86_64-linux-gnu.so", Some("cp37m")),
             (".cpython-310-x86_64-linux-gnu.so", Some("cp310")),
             (".cpython-310-darwin.so", Some("cp310")),
+            (".cpython-313t-darwin.so", Some("cp313t")),
             (".cp310-win_amd64.pyd", Some("cp310")),
             (".cp39-mingw_x86_64.pyd", Some("cp39")),
             (".cpython-312-wasm32-wasi.so", Some("cp312")),

@@ -17,7 +17,7 @@ maturin automatically detects pyo3 bindings when it's added as a dependency in `
 pyo3 bindings has `Py_LIMITED_API`/abi3 support, enable the `abi3` feature of the `pyo3` crate to use it:
 
 ```toml
-pyo3 = { version = "0.18", features = ["abi3"] }
+pyo3 = { version = "0.24", features = ["abi3"] }
 ```
 
 You may additionally specify a minimum Python version by using the `abi3-pyXX`
@@ -25,7 +25,7 @@ format for the pyo3 features, where `XX` is corresponds to a Python version.
 For example `abi3-py37` will indicate a minimum Python version of 3.7.
 
 > **Note**: Read more about abi3 support in [pyo3's
-> documentation](https://pyo3.rs/latest/building_and_distribution.html#py_limited_apiabi3).
+> documentation](https://pyo3.rs/latest/building-and-distribution#py_limited_apiabi3).
 
 ### Cross Compiling
 
@@ -33,7 +33,7 @@ pyo3 bindings has decent cross compilation support.
 For manylinux support the [manylinux-cross](https://github.com/rust-cross/manylinux-cross) docker images can be used.
 
 > **Note**: Read more about cross compiling in [pyo3's
-> documentation](https://pyo3.rs/latest/building_and_distribution.html#cross-compiling).
+> documentation](https://pyo3.rs/latest/building-and-distribution#cross-compiling).
 
 ## `cffi`
 
@@ -73,14 +73,6 @@ from Python.
 > **Note**: Maturin _does not_ automatically detect `cffi` bindings. You _must_
 > specify them via either command line with `-b cffi` or in `pyproject.toml`.
 
-## `rust-cpython`
-
-[rust-cpython](https://github.com/dgrunwald/rust-cpython) is Rust bindings for
-the Python interpreter. Currently it only supports CPython.
-
-Maturin automatically detects rust-cpython bindings when it's added as a
-dependency in `Cargo.toml`.
-
 ## `bin`
 
 Maturin also supports distributing binary applications written in Rust as
@@ -113,7 +105,7 @@ fn print_cli_args(py: Python) -> PyResult<()> {
 }
 
 #[pymodule]
-fn my_module(_py: Python, m: &PyModule) -> PyResult<()> {
+fn my_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(print_cli_args))?;
 
     Ok(())
@@ -131,11 +123,3 @@ print_cli_args = "my_module:print_cli_args"
 
 uniffi bindings use [uniffi-rs](https://mozilla.github.io/uniffi-rs/) to generate Python `ctypes` bindings
 from an interface definition file. uniffi wheels are compatible with all python versions including pypy.
-
-You need to install [uniffi-bindgen](https://mozilla.github.io/uniffi-rs/tutorial/Prerequisites.html#the-uniffi-bindgen-cli-tool) first to build wheels for `uniffi` bindings:
-
-```bash
-pip install uniffi-bindgen==0.24.1
-```
-
-Note that `uniffi-bindgen` version should be aligned with your Rust `uniffi` dependency version.

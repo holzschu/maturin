@@ -1,13 +1,15 @@
 //! To speed up the tests, they are tests all collected in a single module
 
 use common::{
-    develop, errors, get_python_implementation, handle_result, integration, other, test_python_path,
+    develop, errors, handle_result, integration, other, test_python_implementation,
+    TestInstallBackend,
 };
-use indoc::indoc;
+use expect_test::expect;
 use maturin::pyproject_toml::SdistGenerator;
-use maturin::Target;
+use rstest::rstest;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::Duration;
 use time::macros::datetime;
 use which::which;
 
@@ -20,6 +22,7 @@ fn develop_pyo3_pure() {
         None,
         "develop-pyo3-pure",
         false,
+        TestInstallBackend::Pip,
     ));
 }
 
@@ -33,6 +36,7 @@ fn develop_pyo3_pure_conda() {
             None,
             "develop-pyo3-pure-conda",
             true,
+            TestInstallBackend::Pip,
         ));
     }
 }
@@ -44,6 +48,7 @@ fn develop_pyo3_mixed() {
         None,
         "develop-pyo3-mixed",
         false,
+        TestInstallBackend::Pip,
     ));
 }
 
@@ -54,6 +59,7 @@ fn develop_pyo3_mixed_include_exclude() {
         None,
         "develop-pyo3-mixed-include-exclude",
         false,
+        TestInstallBackend::Pip,
     ));
 }
 
@@ -64,6 +70,18 @@ fn develop_pyo3_mixed_submodule() {
         None,
         "develop-pyo3-mixed-submodule",
         false,
+        TestInstallBackend::Pip,
+    ));
+}
+
+#[test]
+fn develop_pyo3_mixed_with_path_dep() {
+    handle_result(develop::test_develop(
+        "test-crates/pyo3-mixed-with-path-dep",
+        None,
+        "develop-pyo3-mixed-with-path-dep",
+        false,
+        TestInstallBackend::Pip,
     ));
 }
 
@@ -74,6 +92,7 @@ fn develop_pyo3_mixed_implicit() {
         None,
         "develop-pyo3-mixed-implicit",
         false,
+        TestInstallBackend::Pip,
     ));
 }
 
@@ -84,6 +103,7 @@ fn develop_pyo3_mixed_py_subdir() {
         None,
         "develop-pyo3-mixed-py-subdir",
         false,
+        TestInstallBackend::Pip,
     ));
 }
 
@@ -94,26 +114,39 @@ fn develop_pyo3_mixed_src_layout() {
         None,
         "develop-pyo3-mixed-src",
         false,
+        TestInstallBackend::Pip,
     ));
 }
 
 #[test]
 fn develop_cffi_pure() {
+    let python_implementation = test_python_implementation().unwrap();
+    if env::var("GITHUB_ACTIONS").is_ok() && python_implementation == "pypy" {
+        // TODO: PyPy hangs on cffi test sometimes
+        return;
+    }
     handle_result(develop::test_develop(
         "test-crates/cffi-pure",
         None,
         "develop-cffi-pure",
         false,
+        TestInstallBackend::Pip,
     ));
 }
 
 #[test]
 fn develop_cffi_mixed() {
+    let python_implementation = test_python_implementation().unwrap();
+    if env::var("GITHUB_ACTIONS").is_ok() && python_implementation == "pypy" {
+        // PyPy hangs on cffi test sometimes
+        return;
+    }
     handle_result(develop::test_develop(
         "test-crates/cffi-mixed",
         None,
         "develop-cffi-mixed",
         false,
+        TestInstallBackend::Pip,
     ));
 }
 
@@ -125,8 +158,20 @@ fn develop_uniffi_pure() {
             None,
             "develop-uniffi-pure",
             false,
+            TestInstallBackend::Pip,
         ));
     }
+}
+
+#[test]
+fn develop_uniffi_pure_proc_macro() {
+    handle_result(develop::test_develop(
+        "test-crates/uniffi-pure-proc-macro",
+        None,
+        "develop-uniffi-pure-proc-macro",
+        false,
+        TestInstallBackend::Pip,
+    ));
 }
 
 #[test]
@@ -137,37 +182,81 @@ fn develop_uniffi_mixed() {
             None,
             "develop-uniffi-mixed",
             false,
+            TestInstallBackend::Pip,
         ));
     }
 }
 
 #[test]
-fn develop_hello_world() {
+fn develop_uniffi_multiple_binding_files() {
+    if env::var("GITHUB_ACTIONS").is_ok() || which("uniffi-bindgen").is_ok() {
+        handle_result(develop::test_develop(
+            "test-crates/uniffi-multiple-binding-files",
+            None,
+            "develop-uniffi-multiple-binding-files",
+            false,
+            TestInstallBackend::Pip,
+        ));
+    }
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(60))]
+#[case(TestInstallBackend::Pip, "pip")]
+#[case(TestInstallBackend::Uv, "uv")]
+#[test]
+fn develop_hello_world(#[case] backend: TestInstallBackend, #[case] name: &str) {
+    // Only run uv tests on platforms that has wheel on PyPI or when uv binary is found
+    if matches!(backend, TestInstallBackend::Uv)
+        && !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))
+        && which("uv").is_err()
+    {
+        return;
+    }
+
     handle_result(develop::test_develop(
         "test-crates/hello-world",
         None,
-        "develop-hello-world",
+        format!("develop-hello-world-{}", name).as_str(),
         false,
+        backend,
     ));
 }
 
+#[rstest]
+#[timeout(Duration::from_secs(60))]
+#[case(TestInstallBackend::Pip, "pip")]
+#[case(TestInstallBackend::Uv, "uv")]
 #[test]
-fn develop_pyo3_ffi_pure() {
+fn develop_pyo3_ffi_pure(#[case] backend: TestInstallBackend, #[case] name: &str) {
+    // Only run uv tests on platforms that has wheel on PyPI or when uv binary is found
+    if matches!(backend, TestInstallBackend::Uv)
+        && !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))
+        && which("uv").is_err()
+    {
+        return;
+    }
+
     handle_result(develop::test_develop(
         "test-crates/pyo3-ffi-pure",
         None,
-        "develop-pyo3-ffi-pure",
+        format!("develop-pyo3-ffi-pure-{}", name).as_str(),
         false,
+        backend,
     ));
 }
 
 #[test]
 fn integration_pyo3_bin() {
-    let python = test_python_path().map(PathBuf::from).unwrap_or_else(|| {
-        let target = Target::from_target_triple(None).unwrap();
-        target.get_python()
-    });
-    let python_implementation = get_python_implementation(&python).unwrap();
+    let python_implementation = test_python_implementation().unwrap();
     if python_implementation == "pypy" || python_implementation == "graalpy" {
         // PyPy & GraalPy do not support the 'auto-initialize' feature of pyo3
         return;
@@ -227,6 +316,17 @@ fn integration_pyo3_mixed_submodule() {
 }
 
 #[test]
+fn integration_pyo3_mixed_with_path_dep() {
+    handle_result(integration::test_integration(
+        "test-crates/pyo3-mixed-with-path-dep",
+        None,
+        "integration-pyo3-mixed-with-path-dep",
+        false,
+        None,
+    ));
+}
+
+#[test]
 fn integration_pyo3_mixed_implicit() {
     handle_result(integration::test_integration(
         "test-crates/pyo3-mixed-implicit",
@@ -273,6 +373,11 @@ fn integration_pyo3_pure_conda() {
 
 #[test]
 fn integration_cffi_pure() {
+    let python_implementation = test_python_implementation().unwrap();
+    if env::var("GITHUB_ACTIONS").is_ok() && python_implementation == "pypy" {
+        // PyPy hangs on cffi test sometimes
+        return;
+    }
     handle_result(integration::test_integration(
         "test-crates/cffi-pure",
         None,
@@ -284,6 +389,11 @@ fn integration_cffi_pure() {
 
 #[test]
 fn integration_cffi_mixed() {
+    let python_implementation = test_python_implementation().unwrap();
+    if env::var("GITHUB_ACTIONS").is_ok() && python_implementation == "pypy" {
+        // PyPy hangs on cffi test sometimes
+        return;
+    }
     handle_result(integration::test_integration(
         "test-crates/cffi-mixed",
         None,
@@ -304,6 +414,17 @@ fn integration_uniffi_pure() {
             None,
         ));
     }
+}
+
+#[test]
+fn integration_uniffi_pure_proc_macro() {
+    handle_result(integration::test_integration(
+        "test-crates/uniffi-pure-proc-macro",
+        None,
+        "integration-uniffi-pure-proc-macro",
+        false,
+        None,
+    ));
 }
 
 #[test]
@@ -353,6 +474,28 @@ fn integration_with_data() {
 }
 
 #[test]
+fn integration_readme_duplication() {
+    handle_result(integration::test_integration(
+        "test-crates/readme-duplication/readme-py",
+        None,
+        "integration-readme-duplication",
+        false,
+        None,
+    ));
+}
+
+#[test]
+fn integration_workspace_inverted_order() {
+    handle_result(integration::test_integration(
+        "test-crates/workspace-inverted-order/path-dep-with-root",
+        None,
+        "integration-workspace-inverted-order",
+        false,
+        None,
+    ));
+}
+
+#[test]
 // Sourced from https://pypi.org/project/wasmtime/11.0.0/#files
 // update with wasmtime updates
 #[cfg(any(
@@ -375,15 +518,12 @@ fn integration_wasm_hello_world() {
         None,
         "integration-wasm-hello-world",
         false,
-        Some("wasm32-wasi"),
+        Some("wasm32-wasip1"),
     ));
 
-    let python = test_python_path().map(PathBuf::from).unwrap_or_else(|| {
-        let target = Target::from_target_triple(None).unwrap();
-        target.get_python()
-    });
-    let python_implementation = get_python_implementation(&python).unwrap();
-    let venv_name = format!("integration-wasm-hello-world-py3-wasm32-wasi-{python_implementation}");
+    let python_implementation = test_python_implementation().unwrap();
+    let venv_name =
+        format!("integration-wasm-hello-world-py3-wasm32-wasip1-{python_implementation}");
 
     // Make sure we're actually running wasm
     assert!(Path::new("test-crates")
@@ -410,23 +550,18 @@ fn abi3_without_version() {
         target_os = "linux",
         target_env = "gnu",
         any(
-            target_arch = "i686",
+            target_arch = "x86",
             target_arch = "x86_64",
             target_arch = "aarch64",
             target_arch = "powerpc64",
-            target_arch = "powerpc64le",
             target_arch = "s390x",
-            target_arch = "armv7"
+            target_arch = "arm"
         )
     )),
     ignore
 )]
 fn pyo3_no_extension_module() {
-    let python = test_python_path().map(PathBuf::from).unwrap_or_else(|| {
-        let target = Target::from_target_triple(None).unwrap();
-        target.get_python()
-    });
-    let python_implementation = get_python_implementation(&python).unwrap();
+    let python_implementation = test_python_implementation().unwrap();
     if python_implementation == "cpython" {
         handle_result(errors::pyo3_no_extension_module())
     }
@@ -463,9 +598,42 @@ fn workspace_cargo_lock() {
 }
 
 #[test]
+fn workspace_members_beneath_pyproject_sdist() {
+    let cargo_toml = expect![[r#"
+        [workspace]
+        resolver = "2"
+        members = ["pyo3-mixed-workspace", "python/pyo3-mixed-workspace-py"]
+        "#]];
+    handle_result(other::test_source_distribution(
+        "test-crates/pyo3-mixed-workspace/rust/python/pyo3-mixed-workspace-py",
+        SdistGenerator::Cargo,
+        expect![[r#"
+            {
+                "pyo3_mixed_workspace-2.1.3/PKG-INFO",
+                "pyo3_mixed_workspace-2.1.3/pyproject.toml",
+                "pyo3_mixed_workspace-2.1.3/rust/Cargo.lock",
+                "pyo3_mixed_workspace-2.1.3/rust/Cargo.toml",
+                "pyo3_mixed_workspace-2.1.3/rust/pyo3-mixed-workspace/Cargo.toml",
+                "pyo3_mixed_workspace-2.1.3/rust/pyo3-mixed-workspace/src/lib.rs",
+                "pyo3_mixed_workspace-2.1.3/rust/python/pyo3-mixed-workspace-py/Cargo.toml",
+                "pyo3_mixed_workspace-2.1.3/rust/python/pyo3-mixed-workspace-py/src/lib.rs",
+                "pyo3_mixed_workspace-2.1.3/src/pyo3_mixed_workspace/__init__.py",
+                "pyo3_mixed_workspace-2.1.3/src/pyo3_mixed_workspace/python_module/__init__.py",
+                "pyo3_mixed_workspace-2.1.3/src/pyo3_mixed_workspace/python_module/double.py",
+                "pyo3_mixed_workspace-2.1.3/src/tests/test_pyo3_mixed.py",
+            }
+        "#]],
+        Some((
+            Path::new("pyo3_mixed_workspace-2.1.3/rust/Cargo.toml"),
+            cargo_toml,
+        )),
+        "sdist-workspace-members-beneath_pyproject",
+    ))
+}
+
+#[test]
 fn workspace_members_non_local_dep_sdist() {
-    let cargo_toml = indoc!(
-        r#"
+    let cargo_toml = expect![[r#"
         [package]
         authors = ["konstin <konstin@mailbox.org>"]
         name = "pyo3-pure"
@@ -475,29 +643,34 @@ fn workspace_members_non_local_dep_sdist() {
         license = "MIT"
 
         [dependencies]
-        pyo3 = { version = "0.19.0", features = ["abi3-py37", "extension-module", "generate-import-lib"] }
+        pyo3 = { version = "0.24.0", features = [
+            "abi3-py37",
+            "extension-module",
+            "generate-import-lib",
+        ] }
 
         [lib]
         name = "pyo3_pure"
         crate-type = ["cdylib"]
-        "#
-    );
+    "#]];
     handle_result(other::test_source_distribution(
         "test-crates/pyo3-pure",
         SdistGenerator::Cargo,
-        vec![
-            "pyo3_pure-0.1.0+abc123de/Cargo.lock",
-            "pyo3_pure-0.1.0+abc123de/Cargo.toml",
-            "pyo3_pure-0.1.0+abc123de/LICENSE",
-            "pyo3_pure-0.1.0+abc123de/PKG-INFO",
-            "pyo3_pure-0.1.0+abc123de/README.md",
-            "pyo3_pure-0.1.0+abc123de/check_installed/check_installed.py",
-            "pyo3_pure-0.1.0+abc123de/pyo3_pure.pyi",
-            "pyo3_pure-0.1.0+abc123de/pyproject.toml",
-            "pyo3_pure-0.1.0+abc123de/src/lib.rs",
-            "pyo3_pure-0.1.0+abc123de/tests/test_pyo3_pure.py",
-            "pyo3_pure-0.1.0+abc123de/tox.ini",
-        ],
+        expect![[r#"
+            {
+                "pyo3_pure-0.1.0+abc123de/Cargo.lock",
+                "pyo3_pure-0.1.0+abc123de/Cargo.toml",
+                "pyo3_pure-0.1.0+abc123de/LICENSE",
+                "pyo3_pure-0.1.0+abc123de/PKG-INFO",
+                "pyo3_pure-0.1.0+abc123de/README.md",
+                "pyo3_pure-0.1.0+abc123de/check_installed/check_installed.py",
+                "pyo3_pure-0.1.0+abc123de/pyo3_pure.pyi",
+                "pyo3_pure-0.1.0+abc123de/pyproject.toml",
+                "pyo3_pure-0.1.0+abc123de/src/lib.rs",
+                "pyo3_pure-0.1.0+abc123de/tests/test_pyo3_pure.py",
+                "pyo3_pure-0.1.0+abc123de/tox.ini",
+            }
+        "#]],
         Some((Path::new("pyo3_pure-0.1.0+abc123de/Cargo.toml"), cargo_toml)),
         "sdist-workspace-members-non-local-dep",
     ))
@@ -508,26 +681,27 @@ fn lib_with_path_dep_sdist() {
     handle_result(other::test_source_distribution(
         "test-crates/sdist_with_path_dep",
         SdistGenerator::Cargo,
-        vec![
-            "sdist_with_path_dep-0.1.0/local_dependencies/some_path_dep/Cargo.toml",
-            "sdist_with_path_dep-0.1.0/local_dependencies/some_path_dep/src/lib.rs",
-            "sdist_with_path_dep-0.1.0/local_dependencies/transitive_path_dep/Cargo.toml",
-            "sdist_with_path_dep-0.1.0/local_dependencies/transitive_path_dep/src/lib.rs",
-            "sdist_with_path_dep-0.1.0/Cargo.toml",
-            "sdist_with_path_dep-0.1.0/Cargo.lock",
-            "sdist_with_path_dep-0.1.0/pyproject.toml",
-            "sdist_with_path_dep-0.1.0/src/lib.rs",
-            "sdist_with_path_dep-0.1.0/PKG-INFO",
-        ],
+        expect![[r#"
+            {
+                "sdist_with_path_dep-0.1.0/PKG-INFO",
+                "sdist_with_path_dep-0.1.0/pyproject.toml",
+                "sdist_with_path_dep-0.1.0/sdist_with_path_dep/Cargo.lock",
+                "sdist_with_path_dep-0.1.0/sdist_with_path_dep/Cargo.toml",
+                "sdist_with_path_dep-0.1.0/sdist_with_path_dep/src/lib.rs",
+                "sdist_with_path_dep-0.1.0/some_path_dep/Cargo.toml",
+                "sdist_with_path_dep-0.1.0/some_path_dep/src/lib.rs",
+                "sdist_with_path_dep-0.1.0/transitive_path_dep/Cargo.toml",
+                "sdist_with_path_dep-0.1.0/transitive_path_dep/src/lib.rs",
+            }
+        "#]],
         None,
         "sdist-lib-with-path-dep",
     ))
 }
 
 #[test]
-fn lib_with_target_path_dep() {
-    let cargo_toml = indoc!(
-        r#"
+fn lib_with_target_path_dep_sdist() {
+    let cargo_toml = expect![[r#"
         [package]
         name = "sdist_with_target_path_dep"
         version = "0.1.0"
@@ -538,29 +712,29 @@ fn lib_with_target_path_dep() {
         crate-type = ["cdylib"]
 
         [dependencies]
-        # Don't use the macros feature, which makes compilation much faster
-        pyo3 = { version = "0.19.0", default-features = false, features = ["extension-module"] }
+        pyo3 = { version = "0.24.0", features = ["extension-module"] }
 
         [target.'cfg(not(target_endian = "all-over-the-place"))'.dependencies]
-        some_path_dep = { path = "local_dependencies/some_path_dep" }
-        "#
-    );
+        some_path_dep = { path = "../some_path_dep" }
+    "#]];
     handle_result(other::test_source_distribution(
         "test-crates/sdist_with_target_path_dep",
         SdistGenerator::Cargo,
-        vec![
-            "sdist_with_target_path_dep-0.1.0/local_dependencies/some_path_dep/Cargo.toml",
-            "sdist_with_target_path_dep-0.1.0/local_dependencies/some_path_dep/src/lib.rs",
-            "sdist_with_target_path_dep-0.1.0/local_dependencies/transitive_path_dep/Cargo.toml",
-            "sdist_with_target_path_dep-0.1.0/local_dependencies/transitive_path_dep/src/lib.rs",
-            "sdist_with_target_path_dep-0.1.0/Cargo.toml",
-            "sdist_with_target_path_dep-0.1.0/Cargo.lock",
-            "sdist_with_target_path_dep-0.1.0/pyproject.toml",
-            "sdist_with_target_path_dep-0.1.0/src/lib.rs",
-            "sdist_with_target_path_dep-0.1.0/PKG-INFO",
-        ],
+        expect![[r#"
+            {
+                "sdist_with_target_path_dep-0.1.0/PKG-INFO",
+                "sdist_with_target_path_dep-0.1.0/pyproject.toml",
+                "sdist_with_target_path_dep-0.1.0/sdist_with_target_path_dep/Cargo.lock",
+                "sdist_with_target_path_dep-0.1.0/sdist_with_target_path_dep/Cargo.toml",
+                "sdist_with_target_path_dep-0.1.0/sdist_with_target_path_dep/src/lib.rs",
+                "sdist_with_target_path_dep-0.1.0/some_path_dep/Cargo.toml",
+                "sdist_with_target_path_dep-0.1.0/some_path_dep/src/lib.rs",
+                "sdist_with_target_path_dep-0.1.0/transitive_path_dep/Cargo.toml",
+                "sdist_with_target_path_dep-0.1.0/transitive_path_dep/src/lib.rs",
+            }
+        "#]],
         Some((
-            Path::new("sdist_with_target_path_dep-0.1.0/Cargo.toml"),
+            Path::new("sdist_with_target_path_dep-0.1.0/sdist_with_target_path_dep/Cargo.toml"),
             cargo_toml,
         )),
         "sdist-lib-with-target-path-dep",
@@ -572,17 +746,19 @@ fn pyo3_mixed_src_layout_sdist() {
     handle_result(other::test_source_distribution(
         "test-crates/pyo3-mixed-src/rust",
         SdistGenerator::Cargo,
-        vec![
-            "pyo3_mixed_src-2.1.3/pyproject.toml",
-            "pyo3_mixed_src-2.1.3/src/pyo3_mixed_src/__init__.py",
-            "pyo3_mixed_src-2.1.3/src/pyo3_mixed_src/python_module/__init__.py",
-            "pyo3_mixed_src-2.1.3/src/pyo3_mixed_src/python_module/double.py",
-            "pyo3_mixed_src-2.1.3/src/tests/test_pyo3_mixed.py",
-            "pyo3_mixed_src-2.1.3/rust/Cargo.toml",
-            "pyo3_mixed_src-2.1.3/rust/Cargo.lock",
-            "pyo3_mixed_src-2.1.3/rust/src/lib.rs",
-            "pyo3_mixed_src-2.1.3/PKG-INFO",
-        ],
+        expect![[r#"
+            {
+                "pyo3_mixed_src-2.1.3/PKG-INFO",
+                "pyo3_mixed_src-2.1.3/pyproject.toml",
+                "pyo3_mixed_src-2.1.3/rust/Cargo.lock",
+                "pyo3_mixed_src-2.1.3/rust/Cargo.toml",
+                "pyo3_mixed_src-2.1.3/rust/src/lib.rs",
+                "pyo3_mixed_src-2.1.3/src/pyo3_mixed_src/__init__.py",
+                "pyo3_mixed_src-2.1.3/src/pyo3_mixed_src/python_module/__init__.py",
+                "pyo3_mixed_src-2.1.3/src/pyo3_mixed_src/python_module/double.py",
+                "pyo3_mixed_src-2.1.3/src/tests/test_pyo3_mixed.py",
+            }
+        "#]],
         None,
         "sdist-pyo3-mixed-src-layout",
     ))
@@ -593,23 +769,23 @@ fn pyo3_mixed_include_exclude_sdist() {
     handle_result(other::test_source_distribution(
         "test-crates/pyo3-mixed-include-exclude",
         SdistGenerator::Cargo,
-        vec![
-            // "pyo3_mixed_include_exclude-2.1.3/.gitignore", // excluded
-            "pyo3_mixed_include_exclude-2.1.3/Cargo.lock",
-            "pyo3_mixed_include_exclude-2.1.3/Cargo.toml",
-            "pyo3_mixed_include_exclude-2.1.3/PKG-INFO",
-            "pyo3_mixed_include_exclude-2.1.3/README.md",
-            "pyo3_mixed_include_exclude-2.1.3/check_installed/check_installed.py",
-            // "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/exclude_this_file, excluded
-            "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/__init__.py",
-            "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/include_this_file", // included
-            "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/python_module/__init__.py",
-            "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/python_module/double.py",
-            "pyo3_mixed_include_exclude-2.1.3/pyproject.toml",
-            "pyo3_mixed_include_exclude-2.1.3/src/lib.rs",
-            // "pyo3_mixed_include_exclude-2.1.3/tests/test_pyo3_mixed_include_exclude.py", excluded
-            "pyo3_mixed_include_exclude-2.1.3/tox.ini",
-        ],
+        expect![[r#"
+            {
+                "pyo3_mixed_include_exclude-2.1.3/.gitignore",
+                "pyo3_mixed_include_exclude-2.1.3/Cargo.lock",
+                "pyo3_mixed_include_exclude-2.1.3/Cargo.toml",
+                "pyo3_mixed_include_exclude-2.1.3/PKG-INFO",
+                "pyo3_mixed_include_exclude-2.1.3/README.md",
+                "pyo3_mixed_include_exclude-2.1.3/check_installed/check_installed.py",
+                "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/__init__.py",
+                "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/include_this_file",
+                "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/python_module/__init__.py",
+                "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/python_module/double.py",
+                "pyo3_mixed_include_exclude-2.1.3/pyproject.toml",
+                "pyo3_mixed_include_exclude-2.1.3/src/lib.rs",
+                "pyo3_mixed_include_exclude-2.1.3/tox.ini",
+            }
+        "#]],
         None,
         "sdist-pyo3-mixed-include-exclude",
     ))
@@ -623,23 +799,23 @@ fn pyo3_mixed_include_exclude_git_sdist_generator() {
     handle_result(other::test_source_distribution(
         "test-crates/pyo3-mixed-include-exclude",
         SdistGenerator::Git,
-        vec![
-            // "pyo3_mixed_include_exclude-2.1.3/.gitignore", // excluded
-            "pyo3_mixed_include_exclude-2.1.3/Cargo.lock",
-            "pyo3_mixed_include_exclude-2.1.3/Cargo.toml",
-            "pyo3_mixed_include_exclude-2.1.3/PKG-INFO",
-            "pyo3_mixed_include_exclude-2.1.3/README.md",
-            "pyo3_mixed_include_exclude-2.1.3/check_installed/check_installed.py",
-            // "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/exclude_this_file, excluded
-            "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/__init__.py",
-            "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/include_this_file", // included
-            "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/python_module/__init__.py",
-            "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/python_module/double.py",
-            "pyo3_mixed_include_exclude-2.1.3/pyproject.toml",
-            "pyo3_mixed_include_exclude-2.1.3/src/lib.rs",
-            // "pyo3_mixed_include_exclude-2.1.3/tests/test_pyo3_mixed_include_exclude.py", excluded
-            "pyo3_mixed_include_exclude-2.1.3/tox.ini",
-        ],
+        expect![[r#"
+            {
+                "pyo3_mixed_include_exclude-2.1.3/.gitignore",
+                "pyo3_mixed_include_exclude-2.1.3/Cargo.lock",
+                "pyo3_mixed_include_exclude-2.1.3/Cargo.toml",
+                "pyo3_mixed_include_exclude-2.1.3/PKG-INFO",
+                "pyo3_mixed_include_exclude-2.1.3/README.md",
+                "pyo3_mixed_include_exclude-2.1.3/check_installed/check_installed.py",
+                "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/__init__.py",
+                "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/include_this_file",
+                "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/python_module/__init__.py",
+                "pyo3_mixed_include_exclude-2.1.3/pyo3_mixed_include_exclude/python_module/double.py",
+                "pyo3_mixed_include_exclude-2.1.3/pyproject.toml",
+                "pyo3_mixed_include_exclude-2.1.3/src/lib.rs",
+                "pyo3_mixed_include_exclude-2.1.3/tox.ini",
+            }
+        "#]],
         None,
         "sdist-pyo3-mixed-include-exclude-git",
     ))
@@ -669,13 +845,16 @@ fn workspace_sdist() {
     handle_result(other::test_source_distribution(
         "test-crates/workspace/py",
         SdistGenerator::Cargo,
-        vec![
-            "py-0.1.0/Cargo.lock",
-            "py-0.1.0/Cargo.toml",
-            "py-0.1.0/PKG-INFO",
-            "py-0.1.0/pyproject.toml",
-            "py-0.1.0/src/main.rs",
-        ],
+        expect![[r#"
+            {
+                "py-0.1.0/Cargo.lock",
+                "py-0.1.0/Cargo.toml",
+                "py-0.1.0/PKG-INFO",
+                "py-0.1.0/py/Cargo.toml",
+                "py-0.1.0/py/src/main.rs",
+                "py-0.1.0/pyproject.toml",
+            }
+        "#]],
         None,
         "sdist-workspace",
     ))
@@ -686,17 +865,20 @@ fn workspace_with_path_dep_sdist() {
     handle_result(other::test_source_distribution(
         "test-crates/workspace_with_path_dep/python",
         SdistGenerator::Cargo,
-        vec![
-            "workspace_with_path_dep-0.1.0/local_dependencies/generic_lib/Cargo.toml",
-            "workspace_with_path_dep-0.1.0/local_dependencies/generic_lib/src/lib.rs",
-            "workspace_with_path_dep-0.1.0/local_dependencies/transitive_lib/Cargo.toml",
-            "workspace_with_path_dep-0.1.0/local_dependencies/transitive_lib/src/lib.rs",
-            "workspace_with_path_dep-0.1.0/python/Cargo.lock",
-            "workspace_with_path_dep-0.1.0/python/Cargo.toml",
-            "workspace_with_path_dep-0.1.0/python/src/lib.rs",
-            "workspace_with_path_dep-0.1.0/pyproject.toml",
-            "workspace_with_path_dep-0.1.0/PKG-INFO",
-        ],
+        expect![[r#"
+            {
+                "workspace_with_path_dep-0.1.0/Cargo.lock",
+                "workspace_with_path_dep-0.1.0/Cargo.toml",
+                "workspace_with_path_dep-0.1.0/PKG-INFO",
+                "workspace_with_path_dep-0.1.0/generic_lib/Cargo.toml",
+                "workspace_with_path_dep-0.1.0/generic_lib/src/lib.rs",
+                "workspace_with_path_dep-0.1.0/pyproject.toml",
+                "workspace_with_path_dep-0.1.0/python/Cargo.toml",
+                "workspace_with_path_dep-0.1.0/python/src/lib.rs",
+                "workspace_with_path_dep-0.1.0/transitive_lib/Cargo.toml",
+                "workspace_with_path_dep-0.1.0/transitive_lib/src/lib.rs",
+            }
+        "#]],
         None,
         "sdist-workspace-with-path-dep",
     ))
@@ -710,20 +892,14 @@ fn workspace_with_path_dep_git_sdist_generator() {
     handle_result(other::test_source_distribution(
         "test-crates/workspace_with_path_dep/python",
         SdistGenerator::Git,
-        vec![
-            "workspace_with_path_dep-0.1.0/Cargo.lock",
-            "workspace_with_path_dep-0.1.0/Cargo.toml",
-            "workspace_with_path_dep-0.1.0/dont_include_in_sdist/Cargo.toml",
-            "workspace_with_path_dep-0.1.0/dont_include_in_sdist/src/main.rs",
-            "workspace_with_path_dep-0.1.0/generic_lib/Cargo.toml",
-            "workspace_with_path_dep-0.1.0/generic_lib/src/lib.rs",
-            "workspace_with_path_dep-0.1.0/pyproject.toml",
-            "workspace_with_path_dep-0.1.0/python/Cargo.toml",
-            "workspace_with_path_dep-0.1.0/python/src/lib.rs",
-            "workspace_with_path_dep-0.1.0/transitive_lib/Cargo.toml",
-            "workspace_with_path_dep-0.1.0/transitive_lib/src/lib.rs",
-            "workspace_with_path_dep-0.1.0/PKG-INFO",
-        ],
+        expect![[r#"
+            {
+                "workspace_with_path_dep-0.1.0/Cargo.toml",
+                "workspace_with_path_dep-0.1.0/PKG-INFO",
+                "workspace_with_path_dep-0.1.0/pyproject.toml",
+                "workspace_with_path_dep-0.1.0/src/lib.rs",
+            }
+        "#]],
         None,
         "sdist-workspace-with-path-dep-git",
     ))
@@ -735,15 +911,18 @@ fn workspace_inheritance_sdist() {
     handle_result(other::test_source_distribution(
         "test-crates/workspace-inheritance/python",
         SdistGenerator::Cargo,
-        vec![
-            "workspace_inheritance-0.1.0/local_dependencies/generic_lib/Cargo.toml",
-            "workspace_inheritance-0.1.0/local_dependencies/generic_lib/src/lib.rs",
-            "workspace_inheritance-0.1.0/Cargo.lock",
-            "workspace_inheritance-0.1.0/Cargo.toml",
-            "workspace_inheritance-0.1.0/pyproject.toml",
-            "workspace_inheritance-0.1.0/src/lib.rs",
-            "workspace_inheritance-0.1.0/PKG-INFO",
-        ],
+        expect![[r#"
+            {
+                "workspace_inheritance-0.1.0/Cargo.lock",
+                "workspace_inheritance-0.1.0/Cargo.toml",
+                "workspace_inheritance-0.1.0/PKG-INFO",
+                "workspace_inheritance-0.1.0/generic_lib/Cargo.toml",
+                "workspace_inheritance-0.1.0/generic_lib/src/lib.rs",
+                "workspace_inheritance-0.1.0/pyproject.toml",
+                "workspace_inheritance-0.1.0/python/Cargo.toml",
+                "workspace_inheritance-0.1.0/python/src/lib.rs",
+            }
+        "#]],
         None,
         "sdist-workspace-inheritance",
     ))

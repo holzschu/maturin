@@ -24,7 +24,7 @@ fn print_cli_args(py: Python) -> PyResult<()> {
 }
 
 #[pymodule]
-fn pyo3_mixed(_py: Python, m: &PyModule) -> PyResult<()> {
+fn pyo3_mixed(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(get_21))?;
     m.add_wrapped(wrap_pyfunction!(print_cli_args))?;
 

@@ -9,6 +9,7 @@ import nox
 PYODIDE_VERSION = os.getenv("PYODIDE_VERSION", "0.23.4")
 GITHUB_ACTIONS = os.getenv("GITHUB_ACTIONS")
 GITHUB_ENV = os.getenv("GITHUB_ENV")
+MSRV = "1.74.0"
 
 
 def append_to_github_env(name: str, value: str):
@@ -17,6 +18,22 @@ def append_to_github_env(name: str, value: str):
 
     with open(GITHUB_ENV, "w+") as f:
         f.write(f"{name}={value}\n")
+
+
+@nox.session(name="update-pyo3", python=False)
+def update_pyo3(session: nox.Session):
+    # TODO: support updating major and minor versions by editing Cargo.toml first
+    test_crate_dir = Path("./test-crates").resolve()
+    crates_to_update = ["pyo3", "pyo3-ffi", "python3-dll-a"]
+    for root, _, files in os.walk(test_crate_dir):
+        if "Cargo.lock" in files:
+            cargo_lock_path = Path(root) / "Cargo.lock"
+            with open(cargo_lock_path, "r") as lock_file:
+                content = lock_file.read()
+                for crate in crates_to_update:
+                    if f'name = "{crate}"' in content:
+                        with session.chdir(root):
+                            session.run("cargo", f"+{MSRV}", "update", "-p", crate, external=True)
 
 
 @nox.session(name="setup-pyodide", python=False)
@@ -40,9 +57,7 @@ def setup_pyodide(session: nox.Session):
                 external=True,
             )
             with open("repodata.json") as f:
-                emscripten_version = (
-                    json.load(f)["info"]["platform"].split("_", 1)[1].replace("_", ".")
-                )
+                emscripten_version = json.load(f)["info"]["platform"].split("_", 1)[1].replace("_", ".")
                 append_to_github_env("EMSCRIPTEN_VERSION", emscripten_version)
 
 

@@ -12,23 +12,26 @@
 //! - upload: Uses ureq to add the upload command.
 //!
 //! - rustls: Makes ureq use the rustls stack so that we can build maturin in a CentOS 6
-//! docker container and which maturin itself manylinux compliant.
+//!   docker container and which maturin itself manylinux compliant.
 //!
 //! - native-tls: Makes ureq use the platform native tls stack
 //!
 //! - password-storage (off by default): Uses the keyring package to store the password. keyring
-//! pulls in a lot of shared libraries and outdated dependencies, so this is off by default, except
-//! for the build on the github releases page.
-//! (https://github.com/hwchen/secret-service-rs/issues/9)
+//!   pulls in a lot of shared libraries and outdated dependencies, so this is off by default, except
+//!   for the build on the github releases page.
+//!   (https://github.com/hwchen/secret-service-rs/issues/9)
 
 #![deny(missing_docs)]
 
-pub use crate::build_context::{BridgeModel, BuildContext, BuiltWheelMetadata};
+pub use crate::bridge::{BridgeModel, PyO3, PyO3Crate};
+pub use crate::build_context::{BuildContext, BuiltWheelMetadata};
 pub use crate::build_options::{BuildOptions, CargoOptions};
 pub use crate::cargo_toml::CargoToml;
 pub use crate::compile::{compile, BuildArtifact};
 pub use crate::develop::{develop, DevelopOptions};
-pub use crate::metadata::{Metadata21, WheelMetadata};
+#[cfg(feature = "schemars")]
+pub use crate::generate_json_schema::{generate_json_schema, GenerateJsonSchemaOptions, Mode};
+pub use crate::metadata::{Metadata24, WheelMetadata};
 pub use crate::module_writer::{
     write_dist_info, ModuleWriter, PathWriter, SDistWriter, WheelWriter,
 };
@@ -42,6 +45,7 @@ pub use crate::upload::{upload, upload_ui, PublishOpt, Registry, UploadError};
 pub use auditwheel::PlatformTag;
 
 mod auditwheel;
+mod bridge;
 mod build_context;
 mod build_options;
 mod cargo_toml;
@@ -51,6 +55,7 @@ pub mod ci;
 mod compile;
 mod cross_compile;
 mod develop;
+mod generate_json_schema;
 mod metadata;
 mod module_writer;
 #[cfg(feature = "scaffolding")]

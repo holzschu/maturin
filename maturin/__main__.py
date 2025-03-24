@@ -4,9 +4,10 @@ import os
 import sys
 from pathlib import Path
 import sysconfig
+from typing import Optional
 
 
-def get_maturin_path() -> Path | None:
+def get_maturin_path() -> Optional[Path]:
     SCRIPT_NAME = "maturin"
 
     def script_dir(scheme: str) -> str:
@@ -40,4 +41,10 @@ if __name__ == "__main__":
         print("Unable to find `maturin` script")
         exit(1)
 
-    os.execv(maturin, [str(maturin)] + sys.argv[1:])
+    if sys.platform == "win32":
+        import subprocess
+
+        code = subprocess.call([str(maturin)] + sys.argv[1:])
+        sys.exit(code)
+    else:
+        os.execv(maturin, [str(maturin)] + sys.argv[1:])

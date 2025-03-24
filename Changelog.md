@@ -1,11 +1,154 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+## [1.8.3]
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (for the cli, not for the crate).
+* Fix relocating shared library for namespace modules in [#2513](https://github.com/PyO3/maturin/pull/2513)
+* Don't install dependencies when running `maturin develop --skip-install` in [#2504](https://github.com/PyO3/maturin/pull/2504)
+* Use emcc.bat to query version on Windows in [#2478](https://github.com/PyO3/maturin/pull/2478)
+* Bump the attest-build-provenance version in the generated ci file in [#2484](https://github.com/PyO3/maturin/pull/2478)
+* Fix platform tag on Solaris/Illumos in [#2483](https://github.com/PyO3/maturin/pull/2483)
+* Fix cargo run uniffi-bindgen when cross compiling in [#2476](https://github.com/PyO3/maturin/pull/2476)
 
-## [Unreleased]
+## [1.8.2]
+
+* Exclude packages not in the dependency tree when finding bindings in [#2426](https://github.com/PyO3/maturin/pull/2426)
+* Use uv automatically when running maturin develop inside uv-created virtualenv in [#2433](https://github.com/PyO3/maturin/pull/2433)
+* Consider abi3 minor version when resolving Python interpreters in [#2437](https://github.com/PyO3/maturin/pull/2437)
+* Handle archived dylibs on AIX in [#2442](https://github.com/PyO3/maturin/pull/2442)
+* Fix unnecessary rebuilds due to pyo3 config file modified time change in [#2446](https://github.com/PyO3/maturin/pull/2446)
+* Fix the name of the .data directory in the generated wheel in [#2449](https://github.com/PyO3/maturin/pull/2449)
+* Update minimal manylinux version for loongarch64 in [#2451](https://github.com/PyO3/maturin/pull/2451)
+
+## [1.8.1]
+
+* Downgrade invalid version info in `pyproject.toml` error to warning in [#2417](https://github.com/PyO3/maturin/pull/2417)
+* Make `maturin develop` fail if version info is invalid in pyproject.toml in [#2418](https://github.com/PyO3/maturin/pull/2418)
+
+## [1.8.0]
+
+* Don't add wheel data to sdist in [#2367](https://github.com/PyO3/maturin/pull/2367)
+* Add sparcv9 architecture support in [#2380](https://github.com/PyO3/maturin/pull/2380)
+* Properly handle dynamic version in pyproject.toml in [#2391](https://github.com/PyO3/maturin/pull/2391)
+* Fix xwin cross compile on non-Windows system in [#2391](https://github.com/PyO3/maturin/pull/2391)
+* Fix interpreter selection for abi3 bindings in [#2392](https://github.com/PyO3/maturin/pull/2392)
+* Use the official recommended naming pattern for cffi module file in [#2406](https://github.com/PyO3/maturin/pull/2406)
+* Add Linux armv5te architecture support in [#2409](https://github.com/PyO3/maturin/pull/2409)
+* Only build Python 3.13t wheels by default for `pyo3` 0.23+ in [#2413](https://github.com/PyO3/maturin/pull/2413)
+
+## [1.7.8]
+
+* Fix aarch64 Windows cross compilation in [#2359](https://github.com/PyO3/maturin/pull/2359)
+
+## [1.7.7]
+
+* Fix abi3 interpreter discovery on Windows in [#2333](https://github.com/PyO3/maturin/pull/2333)
+* Normalize python source directory path in [#2343](https://github.com/PyO3/maturin/pull/2343)
+* Use different binding dirs for different uniffi modules in [#2348](https://github.com/PyO3/maturin/pull/2348)
+* Limit minimal PyPy version based on bindings crate version in [#2351](https://github.com/PyO3/maturin/pull/2351)
+* Do not use `xwin` to compile on Windows when MSVC compiler can build for the target in [#2353](https://github.com/PyO3/maturin/pull/2353)
+
+## [1.7.6]
+
+* Set core metadata version to 2.4 to fix `project.license.files` handling in [#2332](https://github.com/PyO3/maturin/pull/2332)
+
+## [1.7.5]
+
+* Improve wheel reproducibility by sorting external libraries [#2261](https://github.com/PyO3/maturin/pull/2261)
+* Fix Readme and pyproject.toml inclusions for workspace where the bindings crate is not in the root in [#2262](https://github.com/PyO3/maturin/pull/2262)
+* Add support for GNU/Hurd target in [#2306](https://github.com/PyO3/maturin/pull/2306)
+* Add preliminary free-threaded Python wheel building support in [#2310](https://github.com/PyO3/maturin/pull/2310)
+
+## [1.7.4]
+
+* Fix musllinux rpath for non-cffi bindings in [#2233](https://github.com/PyO3/maturin/pull/2233)
+* Add GitHub Actions attestation support to generate-ci in [#2234](https://github.com/PyO3/maturin/pull/2234)
+
+## [1.7.3]
+
+* Fix upload regression to pypi/testpypi in [#2229](https://github.com/PyO3/maturin/pull/2229)
+
+## [1.7.2]
+
+* Fix cross compilation issues for armv7l, mips64 and ppc in [#2204](https://github.com/PyO3/maturin/pull/2204)
+* UniFFI: supports bindings generated from multiple crates in [#2208](https://github.com/PyO3/maturin/pull/2208)
+* Enable `--all-features` when building source distribution in [#2215](https://github.com/PyO3/maturin/pull/2215)
+* Fix rpath when module-name contains `.` in [#2219](https://github.com/PyO3/maturin/pull/2219)
+
+## [1.7.1]
+
+* Forward `cargo package --list` warnings in [#2186](https://github.com/PyO3/maturin/pull/2186)
+* In source distributions, we move the readmes of path dependencies into the respective crate to avoid collision between different readmes in [#2184](https://github.com/PyO3/maturin/pull/2184)
+
+## [1.7.0] - 2024-07-07
+
+* Initial iOS support in [#2101](https://github.com/PyO3/maturin/pull/2102)
+* Remove old import hook in [#2105](https://github.com/PyO3/maturin/pull/2105), use [maturin-import-hook](https://github.com/PyO3/maturin-import-hook) instead
+* Bump MSRV to 1.74.0 in [#2108](https://github.com/PyO3/maturin/pull/2108)
+* Add support for overriding wheel tag with `_PYTHON_HOST_PLATFORM` in [#2122](https://github.com/PyO3/maturin/pull/2122)
+* Don't add files to an archive more than once [#2125](https://github.com/PyO3/maturin/issues/2125)
+* Only use base python executable when `MATURIN_PEP517_USE_BASE_PYTHON` is set in [#2134](https://github.com/PyO3/maturin/pull/2134)
+
+## [1.6.0] - 2024-06-04
+
+* Detect compiling from Linux gnu to Linux musl as cross compiling in [#2010](https://github.com/PyO3/maturin/pull/2010)
+* Add musllinux support to `generate-ci` in [#2011](https://github.com/PyO3/maturin/pull/2011)
+* Add uv support to `develop` command in [#2015](https://github.com/PyO3/maturin/pull/2015)
+* Add support for AIX target in [#2030](https://github.com/PyO3/maturin/pull/2030)
+* Remove rust-cpython support in [#2044](https://github.com/PyO3/maturin/pull/2044)
+* Add a global `-v` option in [#2080](https://github.com/PyO3/maturin/pull/2080)
+* Detect target based on interpreter for pep517 build-wheel  in [#2088](https://github.com/PyO3/maturin/pull/2088)
+* Use base executable when possible in PEP 517 build in [#2094](https://github.com/PyO3/maturin/pull/2094)
+
+## [1.5.1] - 2024-03-21
+
+* Fix usage of `--compatibility` when run as a PEP517 backend in [#1992](https://github.com/PyO3/maturin/pull/1992)
+* Fix upload returning malformed summary error in [#2002](https://github.com/PyO3/maturin/pull/2002)
+
+## [1.5.0] - 2024-03-05
+
+* Bump metadata version from 2.1 to 2.3 in [#1965](https://github.com/PyO3/maturin/pull/1965). Source distributions created by maturin now have reliable metadata, meaning tool such as pip, uv and poetry could skip building them for version resolution.
+* Allow identical `VIRTUAL_ENV` and `CONDA_PREFIX` env vars in [#1879](https://github.com/PyO3/maturin/pull/1879)
+* Reject `-i python` when cross compiling in [#1891](https://github.com/PyO3/maturin/pull/1891)
+* Support uniffi-bindgen in cargo workspaces in [#1909](https://github.com/PyO3/maturin/pull/1909)
+* Add support for configuring `xwin` using env vars in [#1961](https://github.com/PyO3/maturin/pull/1961)
+*  Add validation for crate/package name in new/init in [#1943](https://github.com/PyO3/maturin/pull/1943)
+* Add 32-bit RISC-V support in [#1969](https://github.com/PyO3/maturin/pull/1969)
+* Improve import hook changes in [#1958](https://github.com/PyO3/maturin/pull/1958)
+* Adjust cbindgen Overrides for CFFI in [#1957](https://github.com/PyO3/maturin/pull/1957)
+
+## [1.4.0] - 2023-12-02
+
+* Bump MSRV to 1.67.0 in [#1847](https://github.com/PyO3/maturin/pull/1847)
+* Add support for cross compiling with `cross` in [#1865](https://github.com/PyO3/maturin/pull/1865)
+
+## [1.3.2] - 2023-11-14
+
+* Add support for uniffi library mode in [#1729](https://github.com/PyO3/maturin/pull/1729)
+* Un-deprecate `MATURIN_PEP517_ARGS` env var in [#1820](https://github.com/PyO3/maturin/pull/1820)
+* Fix missing member in Cargo.toml for sdist of nested workspace layout in [#1828](https://github.com/PyO3/maturin/pull/1828)
+* Escape display name in email addresses of wheel metadata in [#1832](https://github.com/PyO3/maturin/pull/1832)
+* Fix rewriting workspace Cargo.toml in sdist in [#1841](https://github.com/PyO3/maturin/pull/1841)
+* Fix glob workspace members matching in sdist in [#1846](https://github.com/PyO3/maturin/pull/1846)
+
+## [1.3.1] - 2023-10-24
+
+* Use external `uniffi-bindgen` if no root package is configured in [#1797](https://github.com/PyO3/maturin/pull/1797)
+* Fix wheel filename for GraalPy in [#1802](https://github.com/PyO3/maturin/pull/1802)
+* Add unittest skeleton to mixed Python/Rust projects in [#1807](https://github.com/PyO3/maturin/pull/1807)
+* Preserve trailing whitespace in new project files in [#1808](https://github.com/PyO3/maturin/pull/1808)
+* Fix missing `workspace.members` in sdist in [#1811](https://github.com/PyO3/maturin/pull/1811)
+* Don't set `MACOSX_DEPLOYMENT_TARGET` for editable builds by default in [#1815](https://github.com/PyO3/maturin/pull/1815)
+
+## [1.3.0] - 2023-10-02
+
+* Refactor Cargo sdist generator to avoid rewriting local dependencies in [#1741](https://github.com/PyO3/maturin/pull/1741)
+* Added `--pip-path` argument to `develop` command in [#1753](https://github.com/PyO3/maturin/pull/1753)
+* Ignore sdist output files when building sdist in [#1756](https://github.com/PyO3/maturin/pull/1756)
+* Use `python.exe` by default in `build` command on Windows in [#1757](https://github.com/PyO3/maturin/pull/1757)
+* Don't require `uniffi-bindgen` to be installed for uniffi bindings in [#1762](https://github.com/PyO3/maturin/pull/1762)
+* Fix platform tag for graalpy in [#1773](https://github.com/PyO3/maturin/pull/1773)
+* Always set minor version to 0 when major version >= 11 for macOS in [#1778](https://github.com/PyO3/maturin/pull/1778)
+* Warning about incorrect maturin version pyproject.toml `[build-system] requires` in [#1793](https://github.com/PyO3/maturin/pull/1793)
 
 ## [1.2.3] - 2023-08-17
 
@@ -760,7 +903,7 @@ With this release, the name of this project changes from _pyo3-pack_ to _maturin
 
 ### Changed
 
- * The `--skip-auditwheel` flag has been deprecated in favor of `--manxlinux=[1|1-unchecked|2010|2010-unchecked|off]`.
+ * The `--skip-auditwheel` flag has been deprecated in favor of `--manylinux=[1|1-unchecked|2010|2010-unchecked|off]`.
  * Switched to rustls. This means the upload feature can be used from the docker container and builds of maturin itself are manylinux compliant when compiled with the musl target.
 
 ## [0.4.2] - 2018-12-15
@@ -907,7 +1050,27 @@ points-0.1.0-py2.py3-none-manylinux1_x86_64.whl | 2,8M | 752K | 85K
 
  * Initial Release
 
-[Unreleased]: https://github.com/pyo3/maturin/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/pyo3/maturin/compare/v1.8.3...HEAD
+[1.8.3]: https://github.com/pyo3/maturin/compare/v1.8.2...v1.8.3
+[1.8.2]: https://github.com/pyo3/maturin/compare/v1.8.1...v1.8.2
+[1.8.1]: https://github.com/pyo3/maturin/compare/v1.8.0...v1.8.1
+[1.8.0]: https://github.com/pyo3/maturin/compare/v1.7.8...v1.8.0
+[1.7.8]: https://github.com/pyo3/maturin/compare/v1.7.7...v1.7.8
+[1.7.7]: https://github.com/pyo3/maturin/compare/v1.7.6...v1.7.7
+[1.7.6]: https://github.com/pyo3/maturin/compare/v1.7.5...v1.7.6
+[1.7.5]: https://github.com/pyo3/maturin/compare/v1.7.4...v1.7.5
+[1.7.4]: https://github.com/pyo3/maturin/compare/v1.7.3...v1.7.4
+[1.7.3]: https://github.com/pyo3/maturin/compare/v1.7.2...v1.7.3
+[1.7.2]: https://github.com/pyo3/maturin/compare/v1.7.1...v1.7.2
+[1.7.1]: https://github.com/pyo3/maturin/compare/v1.7.0...v1.7.1
+[1.7.0]: https://github.com/pyo3/maturin/compare/v1.6.0...v1.7.0
+[1.6.0]: https://github.com/pyo3/maturin/compare/v1.5.1...v1.6.0
+[1.5.1]: https://github.com/pyo3/maturin/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/pyo3/maturin/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/pyo3/maturin/compare/v1.3.2...v1.4.0
+[1.3.2]: https://github.com/pyo3/maturin/compare/v1.3.1...v1.3.2
+[1.3.1]: https://github.com/pyo3/maturin/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/pyo3/maturin/compare/v1.2.3...v1.3.0
 [1.2.3]: https://github.com/pyo3/maturin/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/pyo3/maturin/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/pyo3/maturin/compare/v1.2.0...v1.2.1

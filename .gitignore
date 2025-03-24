@@ -3,6 +3,7 @@ venv*/
 .venv/
 .pytest_cache/
 .tox/
+*.o
 *.so
 *.py[cdo]
 __pycache__/
@@ -16,3 +17,4 @@ test-crates/wheels/
 test-crates/targets/
 test-crates/venvs/
 node_modules
+.idea

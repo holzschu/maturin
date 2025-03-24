@@ -1,13 +1,13 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use expect_test::Expect;
 use flate2::read::GzDecoder;
+use fs_err::File;
 use maturin::pyproject_toml::{SdistGenerator, ToolMaturin};
 use maturin::{BuildOptions, CargoOptions, PlatformTag};
 use pretty_assertions::assert_eq;
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io::Read;
-use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
 use tar::Archive;
 use time::OffsetDateTime;
@@ -68,7 +68,12 @@ pub fn test_musl() -> Result<bool> {
         "test-crates/wheels/test_musl",
     ])?;
 
-    let build_context = options.into_build_context(false, cfg!(feature = "faster-tests"), false)?;
+    let build_context = options
+        .into_build_context()
+        .release(false)
+        .strip(cfg!(feature = "faster-tests"))
+        .editable(false)
+        .build()?;
     let built_lib =
         PathBuf::from("test-crates/targets/test_musl/x86_64-unknown-linux-musl/debug/hello-world");
     if built_lib.is_file() {
@@ -107,7 +112,12 @@ pub fn test_workspace_cargo_lock() -> Result<()> {
         "test-crates/wheels/test_workspace_cargo_lock",
     ])?;
 
-    let build_context = options.into_build_context(false, false, false)?;
+    let build_context = options
+        .into_build_context()
+        .release(false)
+        .strip(false)
+        .editable(false)
+        .build()?;
     let source_distribution = build_context.build_source_distribution()?;
     assert!(source_distribution.is_some());
 
@@ -117,8 +127,8 @@ pub fn test_workspace_cargo_lock() -> Result<()> {
 pub fn test_source_distribution(
     package: impl AsRef<Path>,
     sdist_generator: SdistGenerator,
-    expected_files: Vec<&str>,
-    expected_cargo_toml: Option<(&Path, &str)>,
+    expected_files: Expect,
+    expected_cargo_toml: Option<(&Path, Expect)>,
     unique_name: &str,
 ) -> Result<()> {
     let manifest_path = package.as_ref().join("Cargo.toml");
@@ -137,7 +147,13 @@ pub fn test_source_distribution(
         ..Default::default()
     };
 
-    let mut build_context = build_options.into_build_context(false, false, false)?;
+    let mut build_context = build_options
+        .into_build_context()
+        .release(false)
+        .strip(false)
+        .editable(false)
+        .sdist_only(true)
+        .build()?;
 
     // Override the sdist generator for testing
     let mut pyproject_toml = build_context.pyproject_toml.take().unwrap();
@@ -175,16 +191,18 @@ pub fn test_source_distribution(
             }
         }
     }
+    expected_files.assert_debug_eq(&files);
     assert_eq!(
-        files,
-        BTreeSet::from_iter(expected_files.into_iter().map(ToString::to_string))
+        file_count,
+        files.len(),
+        "duplicated files found in sdist: {:?}",
+        files
     );
-    assert_eq!(file_count, files.len(), "duplicated files found in sdist");
 
     if let Some((cargo_toml_path, expected)) = expected_cargo_toml {
         let cargo_toml = cargo_toml
             .with_context(|| format!("{} not found in sdist", cargo_toml_path.display()))?;
-        assert_eq!(cargo_toml, expected);
+        expected.assert_eq(&cargo_toml.replace("\r\n", "\n"));
     }
     Ok(())
 }
@@ -205,7 +223,12 @@ fn build_wheel_files(package: impl AsRef<Path>, unique_name: &str) -> Result<Zip
         ..Default::default()
     };
 
-    let build_context = build_options.into_build_context(false, false, false)?;
+    let build_context = build_options
+        .into_build_context()
+        .release(false)
+        .strip(false)
+        .editable(false)
+        .build()?;
     let wheels = build_context
         .build_wheels()
         .context("Failed to build wheels")?;
@@ -225,7 +248,7 @@ pub fn check_wheel_mtimes(
     let mut mtimes = BTreeSet::<OffsetDateTime>::new();
 
     for idx in 0..wheel.len() {
-        let mtime = wheel.by_index(idx)?.last_modified().to_time()?;
+        let mtime = wheel.by_index(idx)?.last_modified().unwrap().try_into()?;
         mtimes.insert(mtime);
     }
 
@@ -261,7 +284,12 @@ pub fn abi3_python_interpreter_args() -> Result<()> {
         "test-crates/pyo3-pure/Cargo.toml",
         "--quiet",
     ])?;
-    let result = options.into_build_context(false, cfg!(feature = "faster-tests"), false);
+    let result = options
+        .into_build_context()
+        .release(false)
+        .strip(cfg!(feature = "faster-tests"))
+        .editable(false)
+        .build();
     assert!(result.is_ok());
 
     // Case 2: maturin build -i python3.10, should work because python3.10 is in bundled sysconfigs
@@ -273,7 +301,12 @@ pub fn abi3_python_interpreter_args() -> Result<()> {
         "-i",
         "python3.10",
     ])?;
-    let result = options.into_build_context(false, cfg!(feature = "faster-tests"), false);
+    let result = options
+        .into_build_context()
+        .release(false)
+        .strip(cfg!(feature = "faster-tests"))
+        .editable(false)
+        .build();
     assert!(result.is_ok());
 
     // Windows is a bit different so we exclude it from case 3 & 4
@@ -289,7 +322,12 @@ pub fn abi3_python_interpreter_args() -> Result<()> {
             "-i",
             "python2.7",
         ])?;
-        let result = options.into_build_context(false, cfg!(feature = "faster-tests"), false);
+        let result = options
+            .into_build_context()
+            .release(false)
+            .strip(cfg!(feature = "faster-tests"))
+            .editable(false)
+            .build();
         assert!(result.is_err());
 
         // Case 4: maturin build -i python-does-not-exists, errors because python executable is not found
@@ -301,7 +339,12 @@ pub fn abi3_python_interpreter_args() -> Result<()> {
             "-i",
             "python-does-not-exists",
         ])?;
-        let result = options.into_build_context(false, cfg!(feature = "faster-tests"), false);
+        let result = options
+            .into_build_context()
+            .release(false)
+            .strip(cfg!(feature = "faster-tests"))
+            .editable(false)
+            .build();
         assert!(result.is_err());
     }
 

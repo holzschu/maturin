@@ -1,42 +1,28 @@
-use crate::auditwheel::PlatformTag;
-use crate::build_context::BridgeModel;
+use crate::auditwheel::{AuditWheelMode, PlatformTag};
+use crate::bridge::PyO3Crate;
 use crate::compile::{CompileTarget, LIB_CRATE_TYPES};
 use crate::cross_compile::{find_sysconfigdata, parse_sysconfigdata};
 use crate::project_layout::ProjectResolver;
 use crate::pyproject_toml::ToolMaturin;
-use crate::python_interpreter::{InterpreterConfig, InterpreterKind, MINIMUM_PYTHON_MINOR};
-use crate::{BuildContext, PythonInterpreter, Target};
+use crate::python_interpreter::{InterpreterConfig, InterpreterKind};
+use crate::{BridgeModel, BuildContext, PyO3, PythonInterpreter, Target};
 use anyhow::{bail, format_err, Context, Result};
+use cargo_metadata::{CrateType, PackageId, TargetKind};
 use cargo_metadata::{Metadata, Node};
+use cargo_options::heading;
 use pep440_rs::VersionSpecifiers;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use tracing::debug;
+use tracing::{debug, instrument};
 
-// This is used for BridgeModel::Bindings("pyo3-ffi") and BridgeModel::Bindings("pyo3").
+// This is used for `BridgeModel::PyO3`.
 // These should be treated almost identically but must be correctly identified
 // as one or the other in logs. pyo3-ffi is ordered first because it is newer
 // and more restrictive.
-const PYO3_BINDING_CRATES: [&str; 2] = ["pyo3-ffi", "pyo3"];
-
-fn pyo3_minimum_python_minor_version(major_version: u64, minor_version: u64) -> Option<usize> {
-    if (major_version, minor_version) >= (0, 16) {
-        Some(7)
-    } else {
-        None
-    }
-}
-
-fn pyo3_ffi_minimum_python_minor_version(major_version: u64, minor_version: u64) -> Option<usize> {
-    if (major_version, minor_version) >= (0, 16) {
-        pyo3_minimum_python_minor_version(major_version, minor_version)
-    } else {
-        None
-    }
-}
+const PYO3_BINDING_CRATES: [PyO3Crate; 2] = [PyO3Crate::PyO3Ffi, PyO3Crate::PyO3];
 
 /// Cargo options for the build process
 #[derive(Debug, Default, Serialize, Deserialize, clap::Parser, Clone, Eq, PartialEq)]
@@ -47,35 +33,45 @@ pub struct CargoOptions {
     pub quiet: bool,
 
     /// Number of parallel jobs, defaults to # of CPUs
-    #[arg(short = 'j', long, value_name = "N")]
+    #[arg(short = 'j', long, value_name = "N", help_heading = heading::COMPILATION_OPTIONS)]
     pub jobs: Option<usize>,
 
     /// Build artifacts with the specified Cargo profile
-    #[arg(long, value_name = "PROFILE-NAME")]
+    #[arg(long, value_name = "PROFILE-NAME", help_heading = heading::COMPILATION_OPTIONS)]
     pub profile: Option<String>,
 
     /// Space or comma separated list of features to activate
-    #[arg(short = 'F', long, action = clap::ArgAction::Append)]
+    #[arg(
+        short = 'F',
+        long,
+        action = clap::ArgAction::Append,
+        help_heading = heading::FEATURE_SELECTION,
+    )]
     pub features: Vec<String>,
 
     /// Activate all available features
-    #[arg(long)]
+    #[arg(long, help_heading = heading::FEATURE_SELECTION)]
     pub all_features: bool,
 
     /// Do not activate the `default` feature
-    #[arg(long)]
+    #[arg(long, help_heading = heading::FEATURE_SELECTION)]
     pub no_default_features: bool,
 
     /// Build for the target triple
-    #[arg(long, value_name = "TRIPLE", env = "CARGO_BUILD_TARGET")]
+    #[arg(
+        long,
+        value_name = "TRIPLE",
+        env = "CARGO_BUILD_TARGET",
+        help_heading = heading::COMPILATION_OPTIONS,
+    )]
     pub target: Option<String>,
 
     /// Directory for all generated artifacts
-    #[arg(long, value_name = "DIRECTORY")]
+    #[arg(long, value_name = "DIRECTORY", help_heading = heading::COMPILATION_OPTIONS)]
     pub target_dir: Option<PathBuf>,
 
     /// Path to Cargo.toml
-    #[arg(short = 'm', long, value_name = "PATH")]
+    #[arg(short = 'm', long, value_name = "PATH", help_heading = heading::MANIFEST_OPTIONS)]
     pub manifest_path: Option<PathBuf>,
 
     /// Ignore `rust-version` specification in packages
@@ -83,6 +79,7 @@ pub struct CargoOptions {
     pub ignore_rust_version: bool,
 
     /// Use verbose output (-vv very verbose/build.rs output)
+    // Note that this duplicates the global option, but clap seems to be fine with that.
     #[arg(short = 'v', long, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
@@ -91,15 +88,15 @@ pub struct CargoOptions {
     pub color: Option<String>,
 
     /// Require Cargo.lock and cache are up to date
-    #[arg(long)]
+    #[arg(long, help_heading = heading::MANIFEST_OPTIONS)]
     pub frozen: bool,
 
     /// Require Cargo.lock is up to date
-    #[arg(long)]
+    #[arg(long, help_heading = heading::MANIFEST_OPTIONS)]
     pub locked: bool,
 
     /// Run without accessing the network
-    #[arg(long)]
+    #[arg(long, help_heading = heading::MANIFEST_OPTIONS)]
     pub offline: bool,
 
     /// Override a configuration value (unstable)
@@ -115,7 +112,8 @@ pub struct CargoOptions {
         long,
         value_name = "FMTS",
         value_delimiter = ',',
-        require_equals = true
+        require_equals = true,
+        help_heading = heading::COMPILATION_OPTIONS,
     )]
     pub timings: Option<Vec<String>>,
 
@@ -164,7 +162,7 @@ pub struct BuildOptions {
     pub find_interpreter: bool,
 
     /// Which kind of bindings to use.
-    #[arg(short, long, value_parser = ["pyo3", "pyo3-ffi", "rust-cpython", "cffi", "uniffi", "bin"])]
+    #[arg(short, long, value_parser = ["pyo3", "pyo3-ffi", "cffi", "uniffi", "bin"])]
     pub bindings: Option<String>,
 
     /// The directory to store the built wheels in. Defaults to a new "wheels"
@@ -172,8 +170,12 @@ pub struct BuildOptions {
     #[arg(short, long)]
     pub out: Option<PathBuf>,
 
+    /// Audit wheel for manylinux compliance
+    #[arg(long, conflicts_with = "skip_auditwheel")]
+    pub auditwheel: Option<AuditWheelMode>,
+
     /// Don't check for manylinux compliance
-    #[arg(long = "skip-auditwheel")]
+    #[arg(long, hide = true)]
     pub skip_auditwheel: bool,
 
     /// For manylinux targets, use zig to ensure compliance for the chosen manylinux version
@@ -215,112 +217,279 @@ impl BuildOptions {
         generate_import_lib: bool,
     ) -> Result<Vec<PythonInterpreter>> {
         match bridge {
-            BridgeModel::Bindings(binding_name, _) | BridgeModel::Bin(Some((binding_name, _))) => {
-                let mut interpreters = Vec::new();
-                if let Some(config_file) = env::var_os("PYO3_CONFIG_FILE") {
-                    if !binding_name.starts_with("pyo3") {
-                        bail!("Only pyo3 bindings can be configured with PYO3_CONFIG_FILE");
-                    }
-                    let interpreter_config =
-                        InterpreterConfig::from_pyo3_config(config_file.as_ref(), target)
-                            .context("Invalid PYO3_CONFIG_FILE")?;
-                    interpreters.push(PythonInterpreter::from_config(interpreter_config));
-                } else if binding_name.starts_with("pyo3") && target.cross_compiling() {
-                    if let Some(cross_lib_dir) = env::var_os("PYO3_CROSS_LIB_DIR") {
-                        let host_interpreters =
-                            find_interpreter_in_host(bridge, interpreter, target, requires_python)?;
-                        let host_python = &host_interpreters[0];
-                        eprintln!("🐍 Using host {host_python} for cross-compiling preparation");
-                        // pyo3
-                        env::set_var("PYO3_PYTHON", &host_python.executable);
-                        // rust-cpython, and legacy pyo3 versions
-                        env::set_var("PYTHON_SYS_EXECUTABLE", &host_python.executable);
+            BridgeModel::PyO3(PyO3 { abi3, .. }) | BridgeModel::Bin(Some(PyO3 { abi3, .. })) => {
+                match abi3 {
+                    None => {
+                        let mut interpreters = Vec::new();
+                        if let Some(config_file) = env::var_os("PYO3_CONFIG_FILE") {
+                            let interpreter_config =
+                                InterpreterConfig::from_pyo3_config(config_file.as_ref(), target)
+                                    .context("Invalid PYO3_CONFIG_FILE")?;
+                            interpreters.push(PythonInterpreter::from_config(interpreter_config));
+                        } else if target.cross_compiling() {
+                            if let Some(cross_lib_dir) = env::var_os("PYO3_CROSS_LIB_DIR") {
+                                let host_interpreters = find_interpreter_in_host(
+                                    bridge,
+                                    interpreter,
+                                    target,
+                                    requires_python,
+                                )?;
+                                let host_python = &host_interpreters[0];
+                                eprintln!(
+                                    "🐍 Using host {host_python} for cross-compiling preparation"
+                                );
+                                // pyo3
+                                env::set_var("PYO3_PYTHON", &host_python.executable);
+                                // legacy pyo3 versions
+                                env::set_var("PYTHON_SYS_EXECUTABLE", &host_python.executable);
 
-                        let sysconfig_path = find_sysconfigdata(cross_lib_dir.as_ref(), target)?;
-                        env::set_var(
-                            "MATURIN_PYTHON_SYSCONFIGDATA_DIR",
-                            sysconfig_path.parent().unwrap(),
-                        );
+                                let sysconfig_path =
+                                    find_sysconfigdata(cross_lib_dir.as_ref(), target)?;
+                                env::set_var(
+                                    "MATURIN_PYTHON_SYSCONFIGDATA_DIR",
+                                    sysconfig_path.parent().unwrap(),
+                                );
 
-                        let sysconfig_data = parse_sysconfigdata(host_python, sysconfig_path)?;
-                        let major = sysconfig_data
-                            .get("version_major")
-                            .context("version_major is not defined")?
-                            .parse::<usize>()
-                            .context("Could not parse value of version_major")?;
-                        let minor = sysconfig_data
-                            .get("version_minor")
-                            .context("version_minor is not defined")?
-                            .parse::<usize>()
-                            .context("Could not parse value of version_minor")?;
-                        let abiflags = sysconfig_data
-                            .get("ABIFLAGS")
-                            .map(ToString::to_string)
-                            .unwrap_or_default();
-                        let ext_suffix = sysconfig_data
-                            .get("EXT_SUFFIX")
-                            .context("syconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?;
-                        let soabi = sysconfig_data.get("SOABI");
-                        let interpreter_kind = soabi
-                            .and_then(|tag| {
-                                if tag.starts_with("pypy") {
-                                    Some(InterpreterKind::PyPy)
-                                } else if tag.starts_with("cpython") {
-                                    Some(InterpreterKind::CPython)
-                                } else if tag.starts_with("graalpy") {
-                                    Some(InterpreterKind::GraalPy)
-                                } else {
-                                    None
+                                let sysconfig_data =
+                                    parse_sysconfigdata(host_python, sysconfig_path)?;
+                                let major = sysconfig_data
+                                    .get("version_major")
+                                    .context("version_major is not defined")?
+                                    .parse::<usize>()
+                                    .context("Could not parse value of version_major")?;
+                                let minor = sysconfig_data
+                                    .get("version_minor")
+                                    .context("version_minor is not defined")?
+                                    .parse::<usize>()
+                                    .context("Could not parse value of version_minor")?;
+                                let abiflags = sysconfig_data
+                                    .get("ABIFLAGS")
+                                    .map(ToString::to_string)
+                                    .unwrap_or_default();
+                                let gil_disabled = sysconfig_data
+                                    .get("Py_GIL_DISABLED")
+                                    .map(|x| x == "1")
+                                    .unwrap_or_default();
+                                let ext_suffix = sysconfig_data
+                                    .get("EXT_SUFFIX")
+                                    .context("syconfig didn't define an `EXT_SUFFIX` ಠ_ಠ")?;
+                                let soabi = sysconfig_data.get("SOABI");
+                                let interpreter_kind = soabi
+                                    .and_then(|tag| {
+                                        if tag.starts_with("pypy") {
+                                            Some(InterpreterKind::PyPy)
+                                        } else if tag.starts_with("cpython") {
+                                            Some(InterpreterKind::CPython)
+                                        } else if tag.starts_with("graalpy") {
+                                            Some(InterpreterKind::GraalPy)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .context("unsupported Python interpreter")?;
+                                interpreters.push(PythonInterpreter {
+                                    config: InterpreterConfig {
+                                        major,
+                                        minor,
+                                        interpreter_kind,
+                                        abiflags,
+                                        ext_suffix: ext_suffix.to_string(),
+                                        pointer_width: None,
+                                        gil_disabled,
+                                    },
+                                    executable: PathBuf::new(),
+                                    platform: None,
+                                    runnable: false,
+                                    implementation_name: interpreter_kind
+                                        .to_string()
+                                        .to_ascii_lowercase(),
+                                    soabi: soabi.cloned(),
+                                });
+                            } else {
+                                if interpreter.is_empty() && !self.find_interpreter {
+                                    bail!("Couldn't find any python interpreters. Please specify at least one with -i");
                                 }
-                            })
-                            .context("unsupported Python interpreter")?;
-                        interpreters.push(PythonInterpreter {
-                            config: InterpreterConfig {
-                                major,
-                                minor,
-                                interpreter_kind,
-                                abiflags,
-                                ext_suffix: ext_suffix.to_string(),
-                                pointer_width: None,
-                            },
-                            executable: PathBuf::new(),
-                            platform: None,
-                            runnable: false,
-                            implementation_name: interpreter_kind.to_string().to_ascii_lowercase(),
-                            soabi: soabi.cloned(),
-                        });
-                    } else {
-                        if interpreter.is_empty() && !self.find_interpreter {
-                            bail!("Couldn't find any python interpreters. Please specify at least one with -i");
+                                for interp in interpreter {
+                                    // If `-i` looks like a file path, check if it's a valid interpreter
+                                    if interp.components().count() > 1
+                                        && PythonInterpreter::check_executable(
+                                            interp, target, bridge,
+                                        )?
+                                        .is_none()
+                                    {
+                                        bail!(
+                                            "{} is not a valid python interpreter",
+                                            interp.display()
+                                        );
+                                    }
+                                }
+                                interpreters = find_interpreter_in_sysconfig(
+                                    bridge,
+                                    interpreter,
+                                    target,
+                                    requires_python,
+                                )?;
+                                if interpreters.is_empty() {
+                                    bail!(
+                                        "Couldn't find any python interpreters from '{}'. Please check that both major and minor python version have been specified in -i/--interpreter.",
+                                        interpreter
+                                            .iter()
+                                            .map(|p| p.display().to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    );
+                                }
+                            }
+                        } else {
+                            interpreters =
+                                find_interpreter(bridge, interpreter, target, requires_python)?;
                         }
-                        for interp in interpreter {
-                            // If `-i` looks like a file path, check if it's a valid interpreter
-                            if interp.components().count() > 1
-                                && PythonInterpreter::check_executable(interp, target, bridge)?
-                                    .is_none()
-                            {
-                                bail!("{} is not a valid python interpreter", interp.display());
+
+                        let interpreters_str = interpreters
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<String>>()
+                            .join(", ");
+                        eprintln!("🐍 Found {interpreters_str}");
+
+                        Ok(interpreters)
+                    }
+                    Some((major, minor)) => {
+                        let found_interpreters =
+                            find_interpreter_in_host(bridge, interpreter, target, requires_python)
+                                .or_else(|err| {
+                                    // Can only use sysconfig-derived interpreter on windows if generating the import lib
+                                    if target.is_windows() && !generate_import_lib {
+                                        return Err(err.context("Need a Python interpreter to compile for Windows without PyO3's `generate-import-lib` feature"));
+                                    }
+
+                                    let interps =
+                                        find_interpreter_in_sysconfig(bridge,interpreter, target, requires_python)
+                                            .unwrap_or_default();
+                                    if interps.is_empty() && !self.interpreter.is_empty() {
+                                        // Print error when user supplied `--interpreter` option
+                                        Err(err)
+                                    } else {
+                                        Ok(interps)
+                                    }
+                                })?;
+
+                        if target.is_windows() {
+                            // On windows we might need a Python executable to locate a base prefix for
+                            // linker args, if we're not using PyO3's `generate-import-lib` feature.
+                            if env::var_os("PYO3_CROSS_LIB_DIR").is_some() {
+                                // PYO3_CROSS_LIB_DIR should point to the `libs` directory inside base_prefix
+                                // when cross compiling, so we fake a python interpreter matching it
+                                eprintln!("⚠️  Cross-compiling is poorly supported");
+                                Ok(vec![PythonInterpreter {
+                                    config: InterpreterConfig {
+                                        major: *major as usize,
+                                        minor: *minor as usize,
+                                        interpreter_kind: InterpreterKind::CPython,
+                                        abiflags: "".to_string(),
+                                        ext_suffix: ".pyd".to_string(),
+                                        pointer_width: None,
+                                        gil_disabled: false,
+                                    },
+                                    executable: PathBuf::new(),
+                                    platform: None,
+                                    runnable: false,
+                                    implementation_name: "cpython".to_string(),
+                                    soabi: None,
+                                }])
+                            } else if let Some(config_file) = env::var_os("PYO3_CONFIG_FILE") {
+                                let interpreter_config = InterpreterConfig::from_pyo3_config(
+                                    config_file.as_ref(),
+                                    target,
+                                )
+                                .context("Invalid PYO3_CONFIG_FILE")?;
+                                Ok(vec![PythonInterpreter::from_config(interpreter_config)])
+                            } else if generate_import_lib {
+                                eprintln!("🐍 Not using a specific python interpreter (automatically generating windows import library)");
+                                let mut found_interpreters = found_interpreters;
+                                // fake a python interpreter if none directly found
+                                if found_interpreters.is_empty() {
+                                    found_interpreters.push(PythonInterpreter {
+                                        config: InterpreterConfig {
+                                            major: *major as usize,
+                                            minor: *minor as usize,
+                                            interpreter_kind: InterpreterKind::CPython,
+                                            abiflags: "".to_string(),
+                                            ext_suffix: ".pyd".to_string(),
+                                            pointer_width: None,
+                                            gil_disabled: false,
+                                        },
+                                        executable: PathBuf::new(),
+                                        platform: None,
+                                        runnable: false,
+                                        implementation_name: "cpython".to_string(),
+                                        soabi: None,
+                                    })
+                                }
+                                Ok(found_interpreters)
+                            } else {
+                                if found_interpreters.is_empty() {
+                                    bail!("Failed to find any python interpreter");
+                                }
+                                Ok(found_interpreters)
+                            }
+                        } else {
+                            eprintln!("🐍 Not using a specific python interpreter");
+                            if self.interpreter.is_empty() {
+                                // Fake one to make `BuildContext::build_wheels` happy for abi3 when no cpython/pypy found on host
+                                // The python interpreter config doesn't matter, as it's not used for anything
+                                Ok(vec![PythonInterpreter {
+                                    config: InterpreterConfig {
+                                        major: *major as usize,
+                                        minor: *minor as usize,
+                                        interpreter_kind: InterpreterKind::CPython,
+                                        abiflags: "".to_string(),
+                                        ext_suffix: "".to_string(),
+                                        pointer_width: None,
+                                        gil_disabled: false,
+                                    },
+                                    executable: PathBuf::new(),
+                                    platform: None,
+                                    runnable: false,
+                                    implementation_name: "cpython".to_string(),
+                                    soabi: None,
+                                }])
+                            } else if target.cross_compiling() {
+                                let mut interps = Vec::with_capacity(found_interpreters.len());
+                                let mut pypys = Vec::new();
+                                for interp in found_interpreters {
+                                    if interp.interpreter_kind.is_pypy() {
+                                        pypys.push(PathBuf::from(format!(
+                                            "pypy{}.{}",
+                                            interp.major, interp.minor
+                                        )));
+                                    } else {
+                                        interps.push(interp);
+                                    }
+                                }
+                                // cross compiling to PyPy with abi3 feature enabled,
+                                // we cannot use host pypy so switch to bundled sysconfig instead
+                                if !pypys.is_empty() {
+                                    interps.extend(find_interpreter_in_sysconfig(
+                                        bridge,
+                                        &pypys,
+                                        target,
+                                        requires_python,
+                                    )?)
+                                }
+                                if interps.is_empty() {
+                                    bail!("Failed to find any python interpreter");
+                                }
+                                Ok(interps)
+                            } else {
+                                if found_interpreters.is_empty() {
+                                    bail!("Failed to find any python interpreter");
+                                }
+                                Ok(found_interpreters)
                             }
                         }
-                        interpreters =
-                            find_interpreter_in_sysconfig(interpreter, target, requires_python)?;
                     }
-                } else if binding_name.starts_with("pyo3") {
-                    // Only pyo3/pyo3-ffi bindings supports bundled sysconfig interpreters
-                    interpreters = find_interpreter(bridge, interpreter, target, requires_python)?;
-                } else {
-                    interpreters =
-                        find_interpreter_in_host(bridge, interpreter, target, requires_python)?;
                 }
-
-                let interpreters_str = interpreters
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<String>>()
-                    .join(", ");
-                eprintln!("🐍 Found {interpreters_str}");
-
-                Ok(interpreters)
             }
             BridgeModel::Cffi => {
                 let interpreter =
@@ -329,142 +498,64 @@ impl BuildOptions {
                 Ok(vec![interpreter])
             }
             BridgeModel::Bin(None) | BridgeModel::UniFfi => Ok(vec![]),
-            BridgeModel::BindingsAbi3(major, minor) => {
-                if target.is_windows() {
-                    // Ideally, we wouldn't want to use any python interpreter without abi3 at all.
-                    // Unfortunately, on windows we need one to figure out base_prefix for a linker
-                    // argument.
-                    let interpreters =
-                        find_interpreter_in_host(bridge, interpreter, target, requires_python)
-                            .unwrap_or_default();
-                    if env::var_os("PYO3_CROSS_LIB_DIR").is_some() {
-                        // PYO3_CROSS_LIB_DIR should point to the `libs` directory inside base_prefix
-                        // when cross compiling, so we fake a python interpreter matching it
-                        eprintln!("⚠️  Cross-compiling is poorly supported");
-                        Ok(vec![PythonInterpreter {
-                            config: InterpreterConfig {
-                                major: *major as usize,
-                                minor: *minor as usize,
-                                interpreter_kind: InterpreterKind::CPython,
-                                abiflags: "".to_string(),
-                                ext_suffix: ".pyd".to_string(),
-                                pointer_width: None,
-                            },
-                            executable: PathBuf::new(),
-                            platform: None,
-                            runnable: false,
-                            implementation_name: "cpython".to_string(),
-                            soabi: None,
-                        }])
-                    } else if let Some(config_file) = env::var_os("PYO3_CONFIG_FILE") {
-                        let interpreter_config =
-                            InterpreterConfig::from_pyo3_config(config_file.as_ref(), target)
-                                .context("Invalid PYO3_CONFIG_FILE")?;
-                        Ok(vec![PythonInterpreter::from_config(interpreter_config)])
-                    } else if let Some(interp) = interpreters.get(0) {
-                        eprintln!("🐍 Using {interp} to generate to link bindings (With abi3, an interpreter is only required on windows)");
-                        Ok(interpreters)
-                    } else if generate_import_lib {
-                        eprintln!("🐍 Not using a specific python interpreter (Automatically generating windows import library)");
-                        // fake a python interpreter
-                        Ok(vec![PythonInterpreter {
-                            config: InterpreterConfig {
-                                major: *major as usize,
-                                minor: *minor as usize,
-                                interpreter_kind: InterpreterKind::CPython,
-                                abiflags: "".to_string(),
-                                ext_suffix: ".pyd".to_string(),
-                                pointer_width: None,
-                            },
-                            executable: PathBuf::new(),
-                            platform: None,
-                            runnable: false,
-                            implementation_name: "cpython".to_string(),
-                            soabi: None,
-                        }])
-                    } else {
-                        bail!("Failed to find a python interpreter");
-                    }
-                } else {
-                    let found_interpreters =
-                        find_interpreter_in_host(bridge, interpreter, target, requires_python)
-                            .or_else(|err| {
-                                let interps = find_interpreter_in_sysconfig(
-                                    interpreter,
-                                    target,
-                                    requires_python,
-                                )
-                                .unwrap_or_default();
-                                if interps.is_empty() && !self.interpreter.is_empty() {
-                                    // Print error when user supplied `--interpreter` option
-                                    Err(err)
-                                } else {
-                                    Ok(interps)
-                                }
-                            })?;
-                    eprintln!("🐍 Not using a specific python interpreter");
-                    if self.interpreter.is_empty() {
-                        // Fake one to make `BuildContext::build_wheels` happy for abi3 when no cpython/pypy found on host
-                        // The python interpreter config doesn't matter, as it's not used for anything
-                        Ok(vec![PythonInterpreter {
-                            config: InterpreterConfig {
-                                major: *major as usize,
-                                minor: *minor as usize,
-                                interpreter_kind: InterpreterKind::CPython,
-                                abiflags: "".to_string(),
-                                ext_suffix: "".to_string(),
-                                pointer_width: None,
-                            },
-                            executable: PathBuf::new(),
-                            platform: None,
-                            runnable: false,
-                            implementation_name: "cpython".to_string(),
-                            soabi: None,
-                        }])
-                    } else if target.cross_compiling() {
-                        let mut interps = Vec::with_capacity(found_interpreters.len());
-                        let mut pypys = Vec::new();
-                        for interp in found_interpreters {
-                            if interp.interpreter_kind.is_pypy() {
-                                pypys.push(PathBuf::from(format!(
-                                    "pypy{}.{}",
-                                    interp.major, interp.minor
-                                )));
-                            } else {
-                                interps.push(interp);
-                            }
-                        }
-                        // cross compiling to PyPy with abi3 feature enabled,
-                        // we cannot use host pypy so switch to bundled sysconfig instead
-                        if !pypys.is_empty() {
-                            interps.extend(find_interpreter_in_sysconfig(
-                                &pypys,
-                                target,
-                                requires_python,
-                            )?)
-                        }
-                        if interps.is_empty() {
-                            bail!("Failed to find any python interpreter");
-                        }
-                        Ok(interps)
-                    } else {
-                        if found_interpreters.is_empty() {
-                            bail!("Failed to find any python interpreter");
-                        }
-                        Ok(found_interpreters)
-                    }
-                }
-            }
         }
     }
 
     /// Tries to fill the missing metadata for a BuildContext by querying cargo and python
-    pub fn into_build_context(
-        self,
-        release: bool,
-        strip: bool,
-        editable: bool,
-    ) -> Result<BuildContext> {
+    #[instrument(skip_all)]
+    pub fn into_build_context(self) -> BuildContextBuilder {
+        BuildContextBuilder::new(self)
+    }
+}
+
+#[derive(Debug)]
+pub struct BuildContextBuilder {
+    build_options: BuildOptions,
+    release: bool,
+    strip: bool,
+    editable: bool,
+    sdist_only: bool,
+}
+
+impl BuildContextBuilder {
+    fn new(build_options: BuildOptions) -> Self {
+        Self {
+            build_options,
+            release: false,
+            strip: false,
+            editable: false,
+            sdist_only: false,
+        }
+    }
+
+    pub fn release(mut self, release: bool) -> Self {
+        self.release = release;
+        self
+    }
+
+    pub fn strip(mut self, strip: bool) -> Self {
+        self.strip = strip;
+        self
+    }
+
+    pub fn editable(mut self, editable: bool) -> Self {
+        self.editable = editable;
+        self
+    }
+
+    pub fn sdist_only(mut self, sdist_only: bool) -> Self {
+        self.sdist_only = sdist_only;
+        self
+    }
+
+    pub fn build(self) -> Result<BuildContext> {
+        let Self {
+            build_options,
+            release,
+            strip,
+            editable,
+            sdist_only,
+        } = self;
         let ProjectResolver {
             project_layout,
             cargo_toml_path,
@@ -472,16 +563,19 @@ impl BuildOptions {
             pyproject_toml_path,
             pyproject_toml,
             module_name,
-            metadata21,
+            metadata24,
             mut cargo_options,
             cargo_metadata,
             mut pyproject_toml_maturin_options,
-        } = ProjectResolver::resolve(self.manifest_path.clone(), self.cargo.clone())?;
+        } = ProjectResolver::resolve(
+            build_options.manifest_path.clone(),
+            build_options.cargo.clone(),
+        )?;
         let pyproject = pyproject_toml.as_ref();
 
         let bridge = find_bridge(
             &cargo_metadata,
-            self.bindings.as_deref().or_else(|| {
+            build_options.bindings.as_deref().or_else(|| {
                 pyproject.and_then(|x| {
                     if x.bindings().is_some() {
                         pyproject_toml_maturin_options.push("bindings");
@@ -490,6 +584,7 @@ impl BuildOptions {
                 })
             }),
         )?;
+        debug!("Resolved bridge model: {:?}", bridge);
 
         if !bridge.is_bin() && project_layout.extension_name.contains('-') {
             bail!(
@@ -499,71 +594,65 @@ impl BuildOptions {
             );
         }
 
-        let mut target_triple = self.target.clone();
+        let mut target_triple = build_options.target.clone();
 
         let mut universal2 = target_triple.as_deref() == Some("universal2-apple-darwin");
         // Also try to determine universal2 from ARCHFLAGS environment variable
-        if let Ok(arch_flags) = env::var("ARCHFLAGS") {
-            let arches: HashSet<&str> = arch_flags
-                .split("-arch")
-                .filter_map(|x| {
-                    let x = x.trim();
-                    if x.is_empty() {
-                        None
-                    } else {
-                        Some(x)
-                    }
-                })
-                .collect();
-            match (arches.contains("x86_64"), arches.contains("arm64")) {
-                (true, true) => universal2 = true,
-                (true, false) if target_triple.is_none() => {
-                    target_triple = Some("x86_64-apple-darwin".to_string())
+        if target_triple.is_none() {
+            if let Ok(arch_flags) = env::var("ARCHFLAGS") {
+                let arches: HashSet<&str> = arch_flags
+                    .split("-arch")
+                    .filter_map(|x| {
+                        let x = x.trim();
+                        if x.is_empty() {
+                            None
+                        } else {
+                            Some(x)
+                        }
+                    })
+                    .collect();
+                match (arches.contains("x86_64"), arches.contains("arm64")) {
+                    (true, true) => universal2 = true,
+                    (true, false) => target_triple = Some("x86_64-apple-darwin".to_string()),
+                    (false, true) => target_triple = Some("aarch64-apple-darwin".to_string()),
+                    (false, false) => {}
                 }
-                (false, true) if target_triple.is_none() => {
-                    target_triple = Some("aarch64-apple-darwin".to_string())
-                }
-                _ => {}
-            }
-        };
+            };
+        }
         if universal2 {
-            target_triple = None;
+            // Ensure that target_triple is valid. This is necessary to properly
+            // infer the platform tags when cross-compiling from Linux.
+            target_triple = Some("aarch64-apple-darwin".to_string());
         }
 
-        let target = Target::from_target_triple(target_triple)?;
+        let mut target = Target::from_target_triple(target_triple)?;
+        if !target.user_specified && !universal2 {
+            if let Some(interpreter) = build_options.interpreter.first() {
+                if let Some(detected_target) =
+                    crate::target::detect_arch_from_python(interpreter, &target)
+                {
+                    target = Target::from_target_triple(Some(detected_target))?;
+                }
+            }
+        }
 
-        let wheel_dir = match self.out {
+        let wheel_dir = match build_options.out {
             Some(ref dir) => dir.clone(),
             None => PathBuf::from(&cargo_metadata.target_directory).join("wheels"),
         };
 
         let generate_import_lib = is_generating_import_lib(&cargo_metadata)?;
-        let interpreter = if self.find_interpreter {
-            // Auto-detect interpreters
-            self.find_interpreters(
+        let interpreter = if sdist_only && env::var_os("MATURIN_TEST_PYTHON").is_none() {
+            // We don't need a python interpreter to build sdist only
+            Vec::new()
+        } else {
+            resolve_interpreters(
+                &build_options,
                 &bridge,
-                &[],
                 &target,
-                metadata21.requires_python.as_ref(),
+                metadata24.requires_python.as_ref(),
                 generate_import_lib,
             )?
-        } else {
-            // User given list of interpreters
-            let interpreter = if self.interpreter.is_empty() && !target.cross_compiling() {
-                if cfg!(test) {
-                    match env::var_os("MATURIN_TEST_PYTHON") {
-                        Some(python) => vec![python.into()],
-                        None => vec![PathBuf::from("python3")],
-                    }
-                } else {
-                    vec![PathBuf::from("python3")]
-                }
-            } else {
-                // XXX: False positive clippy warning
-                #[allow(clippy::redundant_clone)]
-                self.interpreter.clone()
-            };
-            self.find_interpreters(&bridge, &interpreter, &target, None, generate_import_lib)?
         };
 
         if cargo_options.args.is_empty() {
@@ -576,11 +665,19 @@ impl BuildOptions {
         }
 
         let strip = pyproject.map(|x| x.strip()).unwrap_or_default() || strip;
-        let skip_auditwheel =
-            pyproject.map(|x| x.skip_auditwheel()).unwrap_or_default() || self.skip_auditwheel;
-        let platform_tags = if self.platform_tag.is_empty() {
+        let skip_auditwheel = pyproject.map(|x| x.skip_auditwheel()).unwrap_or_default()
+            || build_options.skip_auditwheel;
+        let auditwheel = build_options
+            .auditwheel
+            .or_else(|| pyproject.and_then(|x| x.auditwheel()))
+            .unwrap_or(if skip_auditwheel {
+                AuditWheelMode::Skip
+            } else {
+                AuditWheelMode::Repair
+            });
+        let platform_tags = if build_options.platform_tag.is_empty() {
             #[cfg(feature = "zig")]
-            let use_zig = self.zig;
+            let use_zig = build_options.zig;
             #[cfg(not(feature = "zig"))]
             let use_zig = false;
             let compatibility = pyproject
@@ -613,7 +710,7 @@ impl BuildOptions {
                 Vec::new()
             }
         } else {
-            self.platform_tag
+            build_options.platform_tag
         };
 
         for platform_tag in &platform_tags {
@@ -638,7 +735,7 @@ impl BuildOptions {
             );
         }
 
-        let target_dir = self
+        let target_dir = build_options
             .cargo
             .target_dir
             .clone()
@@ -658,7 +755,7 @@ impl BuildOptions {
             project_layout,
             pyproject_toml_path,
             pyproject_toml,
-            metadata21,
+            metadata24,
             crate_name,
             module_name,
             manifest_path: cargo_toml_path,
@@ -666,9 +763,9 @@ impl BuildOptions {
             out: wheel_dir,
             release,
             strip,
-            skip_auditwheel,
+            auditwheel,
             #[cfg(feature = "zig")]
-            zig: self.zig,
+            zig: build_options.zig,
             platform_tag: platform_tags,
             interpreter,
             cargo_metadata,
@@ -677,6 +774,43 @@ impl BuildOptions {
             cargo_options,
         })
     }
+}
+
+fn resolve_interpreters(
+    build_options: &BuildOptions,
+    bridge: &BridgeModel,
+    target: &Target,
+    requires_python: Option<&VersionSpecifiers>,
+    generate_import_lib: bool,
+) -> Result<Vec<PythonInterpreter>, anyhow::Error> {
+    let interpreter = if build_options.find_interpreter {
+        // Auto-detect interpreters
+        build_options.find_interpreters(
+            bridge,
+            &[],
+            target,
+            requires_python,
+            generate_import_lib,
+        )?
+    } else {
+        // User given list of interpreters
+        let interpreter = if build_options.interpreter.is_empty() && !target.cross_compiling() {
+            if cfg!(test) {
+                match env::var_os("MATURIN_TEST_PYTHON") {
+                    Some(python) => vec![python.into()],
+                    None => vec![target.get_python()],
+                }
+            } else {
+                vec![target.get_python()]
+            }
+        } else {
+            // XXX: False positive clippy warning
+            #[allow(clippy::redundant_clone)]
+            build_options.interpreter.clone()
+        };
+        build_options.find_interpreters(bridge, &interpreter, target, None, generate_import_lib)?
+    };
+    Ok(interpreter)
 }
 
 /// Checks for bridge/platform type edge cases
@@ -744,7 +878,7 @@ fn filter_cargo_targets(
         .iter()
         .filter(|target| match bridge {
             BridgeModel::Bin(_) => {
-                let is_bin = target.kind.contains(&"bin".to_string());
+                let is_bin = target.is_bin();
                 if target.required_features.is_empty() {
                     is_bin
                 } else {
@@ -756,7 +890,7 @@ fn filter_cargo_targets(
                             .all(|f| resolved_features.contains(f))
                 }
             }
-            _ => target.kind.contains(&"cdylib".to_string()),
+            _ => target.crate_types.contains(&CrateType::CDyLib),
         })
         .map(|target| CompileTarget {
             target: target.clone(),
@@ -768,9 +902,9 @@ fn filter_cargo_targets(
         // Let's try compile one of the target with `--crate-type cdylib`
         let lib_target = root_pkg.targets.iter().find(|target| {
             target
-                .kind
+                .crate_types
                 .iter()
-                .any(|k| LIB_CRATE_TYPES.contains(&k.as_str()))
+                .any(|crate_type| LIB_CRATE_TYPES.contains(crate_type))
         });
         if let Some(target) = lib_target {
             targets.push(CompileTarget {
@@ -786,7 +920,7 @@ fn filter_cargo_targets(
             config_targets.iter().any(|config_target| {
                 let name_eq = config_target.name == target.name;
                 match &config_target.kind {
-                    Some(kind) => name_eq && target.kind.contains(kind),
+                    Some(kind) => name_eq && target.crate_types.contains(&CrateType::from(*kind)),
                     None => name_eq,
                 }
             })
@@ -812,46 +946,35 @@ fn filter_cargo_targets(
 }
 
 /// pyo3 supports building abi3 wheels if the unstable-api feature is not selected
-fn has_abi3(cargo_metadata: &Metadata) -> Result<Option<(u8, u8)>> {
-    let resolve = cargo_metadata
-        .resolve
-        .as_ref()
-        .context("Expected cargo to return metadata with resolve")?;
+fn has_abi3(deps: &HashMap<&str, &Node>) -> Result<Option<(u8, u8)>> {
     for &lib in PYO3_BINDING_CRATES.iter() {
-        let pyo3_packages = resolve
-            .nodes
-            .iter()
-            .filter(|package| cargo_metadata[&package.id].name.as_str() == lib)
-            .collect::<Vec<_>>();
-        match pyo3_packages.as_slice() {
-            [pyo3_crate] => {
-                // Find the minimal abi3 python version. If there is none, abi3 hasn't been selected
-                // This parser abi3-py{major}{minor} and returns the minimal (major, minor) tuple
-                let abi3_selected = pyo3_crate.features.iter().any(|x| x == "abi3");
+        let lib = lib.as_str();
+        if let Some(pyo3_crate) = deps.get(lib) {
+            // Find the minimal abi3 python version. If there is none, abi3 hasn't been selected
+            // This parser abi3-py{major}{minor} and returns the minimal (major, minor) tuple
+            let abi3_selected = pyo3_crate.features.iter().any(|x| x == "abi3");
 
-                let min_abi3_version = pyo3_crate
-                    .features
-                    .iter()
-                    .filter(|x| x.starts_with("abi3-py") && x.len() >= "abi3-pyxx".len())
-                    .map(|x| {
-                        Ok((
-                            (x.as_bytes()[7] as char).to_string().parse::<u8>()?,
-                            x[8..].parse::<u8>()?,
-                        ))
-                    })
-                    .collect::<Result<Vec<(u8, u8)>>>()
-                    .context(format!("Bogus {lib} cargo features"))?
-                    .into_iter()
-                    .min();
-                if abi3_selected && min_abi3_version.is_none() {
-                    bail!(
+            let min_abi3_version = pyo3_crate
+                .features
+                .iter()
+                .filter(|x| x.starts_with("abi3-py") && x.len() >= "abi3-pyxx".len())
+                .map(|x| {
+                    Ok((
+                        (x.as_bytes()[7] as char).to_string().parse::<u8>()?,
+                        x[8..].parse::<u8>()?,
+                    ))
+                })
+                .collect::<Result<Vec<(u8, u8)>>>()
+                .context(format!("Bogus {lib} cargo features"))?
+                .into_iter()
+                .min();
+            if abi3_selected && min_abi3_version.is_none() {
+                bail!(
                         "You have selected the `abi3` feature but not a minimum version (e.g. the `abi3-py36` feature). \
                         maturin needs a minimum version feature to build abi3 wheels."
                     )
-                }
-                return Ok(min_abi3_version);
             }
-            _ => continue,
+            return Ok(min_abi3_version);
         }
     }
     Ok(None)
@@ -865,6 +988,7 @@ fn is_generating_import_lib(cargo_metadata: &Metadata) -> Result<bool> {
         .as_ref()
         .context("Expected cargo to return metadata with resolve")?;
     for &lib in PYO3_BINDING_CRATES.iter().rev() {
+        let lib = lib.as_str();
         let pyo3_packages = resolve
             .nodes
             .iter()
@@ -885,41 +1009,86 @@ fn is_generating_import_lib(cargo_metadata: &Metadata) -> Result<bool> {
 }
 
 /// Tries to determine the bindings type from dependency
-fn find_bindings(
+fn find_pyo3_bindings(
     deps: &HashMap<&str, &Node>,
     packages: &HashMap<&str, &cargo_metadata::Package>,
-) -> Option<(String, usize)> {
+) -> anyhow::Result<Option<PyO3>> {
+    use crate::bridge::PyO3MetadataRaw;
+
     if deps.get("pyo3").is_some() {
-        let ver = &packages["pyo3"].version;
-        let minor =
-            pyo3_minimum_python_minor_version(ver.major, ver.minor).unwrap_or(MINIMUM_PYTHON_MINOR);
-        Some(("pyo3".to_string(), minor))
+        let pyo3_ffi = &packages["pyo3-ffi"];
+        let metadata =
+            match serde_json::from_value::<Option<PyO3MetadataRaw>>(pyo3_ffi.metadata.clone()) {
+                Ok(Some(metadata)) => Some(metadata.try_into()?),
+                Ok(None) | Err(_) => None,
+            };
+        let version = packages["pyo3"].version.clone();
+        Ok(Some(PyO3 {
+            crate_name: PyO3Crate::PyO3,
+            version,
+            abi3: None,
+            metadata,
+        }))
     } else if deps.get("pyo3-ffi").is_some() {
-        let ver = &packages["pyo3-ffi"].version;
-        let minor = pyo3_ffi_minimum_python_minor_version(ver.major, ver.minor)
-            .unwrap_or(MINIMUM_PYTHON_MINOR);
-        Some(("pyo3-ffi".to_string(), minor))
-    } else if deps.contains_key("cpython") {
-        Some(("rust-cpython".to_string(), MINIMUM_PYTHON_MINOR))
-    } else if deps.contains_key("uniffi") {
-        Some(("uniffi".to_string(), MINIMUM_PYTHON_MINOR))
+        let package = &packages["pyo3-ffi"];
+        let version = package.version.clone();
+        let metadata =
+            match serde_json::from_value::<Option<PyO3MetadataRaw>>(package.metadata.clone()) {
+                Ok(Some(metadata)) => Some(metadata.try_into()?),
+                Ok(None) | Err(_) => None,
+            };
+        Ok(Some(PyO3 {
+            crate_name: PyO3Crate::PyO3Ffi,
+            version,
+            abi3: None,
+            metadata,
+        }))
     } else {
-        None
+        Ok(None)
     }
+}
+
+/// Return a map with all (transitive) dependencies of the *current* crate.
+/// This is different from `metadata.resolve`, which also includes packages
+/// that are used in the same workspace, but on which the current crate does not depend.
+fn current_crate_dependencies(cargo_metadata: &Metadata) -> Result<HashMap<&str, &Node>> {
+    let resolve = cargo_metadata
+        .resolve
+        .as_ref()
+        .context("Expected to get a dependency graph from cargo")?;
+    let root = resolve
+        .root
+        .as_ref()
+        .context("expected to get a root package")?;
+    let nodes: HashMap<&PackageId, &Node> =
+        resolve.nodes.iter().map(|node| (&node.id, node)).collect();
+
+    // Walk the dependency tree to get all (in)direct children.
+    let mut dep_ids = HashSet::with_capacity(nodes.len());
+    let mut todo = Vec::from([root]);
+    while let Some(id) = todo.pop() {
+        for dep in nodes[id].deps.iter() {
+            if dep_ids.contains(&dep.pkg) {
+                continue;
+            }
+            dep_ids.insert(&dep.pkg);
+            todo.push(&dep.pkg);
+        }
+    }
+
+    Ok(nodes
+        .into_iter()
+        .filter_map(|(id, node)| {
+            dep_ids
+                .contains(&id)
+                .then_some((cargo_metadata[id].name.as_ref(), node))
+        })
+        .collect())
 }
 
 /// Tries to determine the [BridgeModel] for the target crate
 pub fn find_bridge(cargo_metadata: &Metadata, bridge: Option<&str>) -> Result<BridgeModel> {
-    let resolve = cargo_metadata
-        .resolve
-        .as_ref()
-        .ok_or_else(|| format_err!("Expected to get a dependency graph from cargo"))?;
-
-    let deps: HashMap<&str, &Node> = resolve
-        .nodes
-        .iter()
-        .map(|node| (cargo_metadata[&node.id].name.as_ref(), node))
-        .collect();
+    let deps = current_crate_dependencies(cargo_metadata)?;
     let packages: HashMap<&str, &cargo_metadata::Package> = cargo_metadata
         .packages
         .iter()
@@ -940,11 +1109,17 @@ pub fn find_bridge(cargo_metadata: &Metadata, bridge: Option<&str>) -> Result<Br
         .iter()
         .filter(|target| {
             target.kind.iter().any(|kind| {
-                kind != "example" && kind != "test" && kind != "bench" && kind != "custom-build"
+                !matches!(
+                    kind,
+                    TargetKind::Bench
+                        | TargetKind::CustomBuild
+                        | TargetKind::Example
+                        | TargetKind::ProcMacro
+                        | TargetKind::Test
+                )
             })
         })
-        .flat_map(|target| target.crate_types.iter())
-        .map(String::as_str)
+        .flat_map(|target| target.crate_types.iter().cloned())
         .collect();
 
     let bridge = if let Some(bindings) = bridge {
@@ -953,61 +1128,56 @@ pub fn find_bridge(cargo_metadata: &Metadata, bridge: Option<&str>) -> Result<Br
         } else if bindings == "uniffi" {
             BridgeModel::UniFfi
         } else if bindings == "bin" {
-            // uniffi bindings don't support bin
-            let bindings =
-                find_bindings(&deps, &packages).filter(|(bindings, _)| bindings != "uniffi");
+            let bindings = find_pyo3_bindings(&deps, &packages)?;
             BridgeModel::Bin(bindings)
         } else {
-            if !deps.contains_key(bindings) {
-                bail!(
-                    "The bindings crate {} was not found in the dependencies list",
-                    bindings
-                );
-            }
-
-            BridgeModel::Bindings(bindings.to_string(), MINIMUM_PYTHON_MINOR)
+            let bindings = find_pyo3_bindings(&deps, &packages)?.context("unknown binding type")?;
+            BridgeModel::PyO3(bindings)
         }
-    } else if let Some((bindings, minor)) = find_bindings(&deps, &packages) {
-        if !targets.contains(&"cdylib") && targets.contains(&"bin") {
-            if bindings == "uniffi" {
-                // uniffi bindings don't support bin
-                BridgeModel::Bin(None)
-            } else {
-                BridgeModel::Bin(Some((bindings, minor)))
-            }
-        } else if bindings == "uniffi" {
-            BridgeModel::UniFfi
+    } else if let Some(bindings) = find_pyo3_bindings(&deps, &packages)? {
+        if !targets.contains(&CrateType::CDyLib) && targets.contains(&CrateType::Bin) {
+            BridgeModel::Bin(Some(bindings))
         } else {
-            BridgeModel::Bindings(bindings, minor)
+            BridgeModel::PyO3(bindings)
         }
-    } else if targets.contains(&"cdylib") {
+    } else if deps.contains_key("uniffi") {
+        BridgeModel::UniFfi
+    } else if targets.contains(&CrateType::CDyLib) {
         BridgeModel::Cffi
-    } else if targets.contains(&"bin") {
-        BridgeModel::Bin(find_bindings(&deps, &packages))
+    } else if targets.contains(&CrateType::Bin) {
+        BridgeModel::Bin(find_pyo3_bindings(&deps, &packages)?)
     } else {
         bail!("Couldn't detect the binding type; Please specify them with --bindings/-b")
     };
 
-    if !(bridge.is_bindings("pyo3") || bridge.is_bindings("pyo3-ffi")) {
+    if !bridge.is_pyo3() {
         eprintln!("🔗 Found {bridge} bindings");
         return Ok(bridge);
     }
 
     for &lib in PYO3_BINDING_CRATES.iter() {
-        if !bridge.is_bin() && bridge.is_bindings(lib) {
-            let pyo3_node = deps[lib];
+        if !bridge.is_bin() && bridge.is_pyo3_crate(lib) {
+            let lib_name = lib.as_str();
+            let pyo3_node = deps[lib_name];
             if !pyo3_node.features.contains(&"extension-module".to_string()) {
                 let version = cargo_metadata[&pyo3_node.id].version.to_string();
                 eprintln!(
                     "⚠️  Warning: You're building a library without activating {lib}'s \
                      `extension-module` feature. \
-                     See https://pyo3.rs/v{version}/building_and_distribution.html#linking"
+                     See https://pyo3.rs/v{version}/building-and-distribution.html#the-extension-module-feature"
                 );
             }
 
-            return if let Some((major, minor)) = has_abi3(cargo_metadata)? {
+            return if let Some((major, minor)) = has_abi3(&deps)? {
                 eprintln!("🔗 Found {lib} bindings with abi3 support for Python ≥ {major}.{minor}");
-                Ok(BridgeModel::BindingsAbi3(major, minor))
+                let pyo3 = bridge.pyo3().expect("should be pyo3 bindings");
+                let bindings = PyO3 {
+                    crate_name: lib,
+                    version: pyo3.version.clone(),
+                    abi3: Some((major, minor)),
+                    metadata: pyo3.metadata.clone(),
+                };
+                Ok(BridgeModel::PyO3(bindings))
             } else {
                 eprintln!("🔗 Found {lib} bindings");
                 Ok(bridge)
@@ -1063,7 +1233,7 @@ fn find_interpreter(
         }
         if !missing.is_empty() {
             let sysconfig_interps =
-                find_interpreter_in_sysconfig(&missing, target, requires_python)?;
+                find_interpreter_in_sysconfig(bridge, &missing, target, requires_python)?;
             found_interpreters.extend(sysconfig_interps);
         }
     } else {
@@ -1119,28 +1289,37 @@ fn find_interpreter_in_host(
 
 /// Find python interpreters in the bundled sysconfig
 fn find_interpreter_in_sysconfig(
+    bridge: &BridgeModel,
     interpreter: &[PathBuf],
     target: &Target,
     requires_python: Option<&VersionSpecifiers>,
 ) -> Result<Vec<PythonInterpreter>> {
     if interpreter.is_empty() {
-        return Ok(PythonInterpreter::find_by_target(target, requires_python));
+        return Ok(PythonInterpreter::find_by_target(
+            target,
+            requires_python,
+            Some(bridge),
+        ));
     }
     let mut interpreters = Vec::new();
     for interp in interpreter {
         let python = interp.display().to_string();
-        let (python_impl, python_ver) = if let Some(ver) = python.strip_prefix("pypy") {
-            (InterpreterKind::PyPy, ver.strip_prefix('-').unwrap_or(ver))
+        let (python_impl, python_ver, abiflags) = if let Some(ver) = python.strip_prefix("pypy") {
+            (
+                InterpreterKind::PyPy,
+                ver.strip_prefix('-').unwrap_or(ver),
+                "",
+            )
         } else if let Some(ver) = python.strip_prefix("graalpy") {
             (
                 InterpreterKind::GraalPy,
                 ver.strip_prefix('-').unwrap_or(ver),
+                "",
             )
         } else if let Some(ver) = python.strip_prefix("python") {
-            (
-                InterpreterKind::CPython,
-                ver.strip_prefix('-').unwrap_or(ver),
-            )
+            // Also accept things like `python3.13t` for free-threaded python
+            let (ver, abiflags) = maybe_free_threaded(ver.strip_prefix('-').unwrap_or(ver));
+            (InterpreterKind::CPython, ver, abiflags)
         } else if python
             .chars()
             .next()
@@ -1148,9 +1327,15 @@ fn find_interpreter_in_sysconfig(
             .unwrap_or(false)
         {
             // Eg: -i 3.9 without interpreter kind, assume it's CPython
-            (InterpreterKind::CPython, &*python)
+            let (ver, abiflags) = maybe_free_threaded(&python);
+            (InterpreterKind::CPython, ver, abiflags)
         } else {
-            bail!("Unsupported Python interpreter: {}", python);
+            // if interpreter not known
+            if std::path::Path::new(&python).is_file() {
+                bail!("Python interpreter should be a kind of interpreter (e.g. 'python3.8' or 'pypy3.9') when cross-compiling, got path to interpreter: {}", python);
+            } else {
+                bail!("Unsupported Python interpreter for cross-compilation: {}; supported interpreters are pypy, graalpy, and python (cpython)", python);
+            }
         };
         if python_ver.is_empty() {
             continue;
@@ -1164,7 +1349,12 @@ fn find_interpreter_in_sysconfig(
         let ver_minor = ver_minor.parse::<usize>().with_context(|| {
             format!("Invalid python interpreter minor version '{ver_minor}', expect a digit")
         })?;
-        let sysconfig = InterpreterConfig::lookup_one(target, python_impl, (ver_major, ver_minor))
+
+        if (ver_major, ver_minor) < (3, 13) && abiflags == "t" {
+            bail!("Free-threaded Python interpreter is only supported on 3.13 and later.");
+        }
+
+        let sysconfig = InterpreterConfig::lookup_one(target, python_impl, (ver_major, ver_minor), abiflags)
             .with_context(|| {
                 format!("Failed to find a {python_impl} {ver_major}.{ver_minor} interpreter in known sysconfig")
             })?;
@@ -1175,6 +1365,14 @@ fn find_interpreter_in_sysconfig(
         interpreters.push(PythonInterpreter::from_config(sysconfig.clone()));
     }
     Ok(interpreters)
+}
+
+fn maybe_free_threaded(python_ver: &str) -> (&str, &str) {
+    if let Some(ver) = python_ver.strip_suffix('t') {
+        (ver, "t")
+    } else {
+        (python_ver, "")
+    }
 }
 
 /// We need to pass the global flags to cargo metadata
@@ -1254,12 +1452,12 @@ impl CargoOptions {
         let mut args_from_pyproject = Vec::new();
 
         if self.manifest_path.is_none() && tool_maturin.manifest_path.is_some() {
-            self.manifest_path = tool_maturin.manifest_path.clone();
+            self.manifest_path.clone_from(&tool_maturin.manifest_path);
             args_from_pyproject.push("manifest-path");
         }
 
         if self.profile.is_none() && tool_maturin.profile.is_some() {
-            self.profile = tool_maturin.profile.clone();
+            self.profile.clone_from(&tool_maturin.profile);
             args_from_pyproject.push("profile");
         }
 
@@ -1327,65 +1525,73 @@ mod test {
     #[test]
     fn test_find_bridge_pyo3() {
         let pyo3_mixed = MetadataCommand::new()
-            .manifest_path(&Path::new("test-crates/pyo3-mixed").join("Cargo.toml"))
+            .manifest_path(Path::new("test-crates/pyo3-mixed").join("Cargo.toml"))
             .exec()
             .unwrap();
 
         assert!(matches!(
             find_bridge(&pyo3_mixed, None),
-            Ok(BridgeModel::Bindings(..))
+            Ok(BridgeModel::PyO3 { .. })
         ));
         assert!(matches!(
             find_bridge(&pyo3_mixed, Some("pyo3")),
-            Ok(BridgeModel::Bindings(..))
+            Ok(BridgeModel::PyO3 { .. })
         ));
-
-        assert!(find_bridge(&pyo3_mixed, Some("rust-cpython")).is_err());
     }
 
     #[test]
     fn test_find_bridge_pyo3_abi3() {
+        use crate::bridge::{PyO3Metadata, PyO3VersionMetadata};
+
         let pyo3_pure = MetadataCommand::new()
-            .manifest_path(&Path::new("test-crates/pyo3-pure").join("Cargo.toml"))
+            .manifest_path(Path::new("test-crates/pyo3-pure").join("Cargo.toml"))
             .exec()
             .unwrap();
 
-        assert!(matches!(
-            find_bridge(&pyo3_pure, None),
-            Ok(BridgeModel::BindingsAbi3(3, 7))
-        ));
-        assert!(matches!(
-            find_bridge(&pyo3_pure, Some("pyo3")),
-            Ok(BridgeModel::BindingsAbi3(3, 7))
-        ));
-        assert!(find_bridge(&pyo3_pure, Some("rust-cpython")).is_err());
+        let bridge = BridgeModel::PyO3(PyO3 {
+            crate_name: PyO3Crate::PyO3,
+            version: semver::Version::new(0, 24, 0),
+            abi3: Some((3, 7)),
+            metadata: Some(PyO3Metadata {
+                cpython: PyO3VersionMetadata {
+                    min_minor: 7,
+                    max_minor: 13,
+                },
+                pypy: PyO3VersionMetadata {
+                    min_minor: 9,
+                    max_minor: 11,
+                },
+            }),
+        });
+        assert_eq!(find_bridge(&pyo3_pure, None).unwrap(), bridge);
+        assert_eq!(find_bridge(&pyo3_pure, Some("pyo3")).unwrap(), bridge);
     }
 
     #[test]
     fn test_find_bridge_pyo3_feature() {
         let pyo3_pure = MetadataCommand::new()
-            .manifest_path(&Path::new("test-crates/pyo3-feature").join("Cargo.toml"))
+            .manifest_path(Path::new("test-crates/pyo3-feature").join("Cargo.toml"))
             .exec()
             .unwrap();
 
         assert!(find_bridge(&pyo3_pure, None).is_err());
 
         let pyo3_pure = MetadataCommand::new()
-            .manifest_path(&Path::new("test-crates/pyo3-feature").join("Cargo.toml"))
+            .manifest_path(Path::new("test-crates/pyo3-feature").join("Cargo.toml"))
             .other_options(vec!["--features=pyo3".to_string()])
             .exec()
             .unwrap();
 
         assert!(matches!(
             find_bridge(&pyo3_pure, None).unwrap(),
-            BridgeModel::Bindings(..)
+            BridgeModel::PyO3 { .. }
         ));
     }
 
     #[test]
     fn test_find_bridge_cffi() {
         let cffi_pure = MetadataCommand::new()
-            .manifest_path(&Path::new("test-crates/cffi-pure").join("Cargo.toml"))
+            .manifest_path(Path::new("test-crates/cffi-pure").join("Cargo.toml"))
             .exec()
             .unwrap();
 
@@ -1395,14 +1601,13 @@ mod test {
         );
         assert_eq!(find_bridge(&cffi_pure, None).unwrap(), BridgeModel::Cffi);
 
-        assert!(find_bridge(&cffi_pure, Some("rust-cpython")).is_err());
         assert!(find_bridge(&cffi_pure, Some("pyo3")).is_err());
     }
 
     #[test]
     fn test_find_bridge_bin() {
         let hello_world = MetadataCommand::new()
-            .manifest_path(&Path::new("test-crates/hello-world").join("Cargo.toml"))
+            .manifest_path(Path::new("test-crates/hello-world").join("Cargo.toml"))
             .exec()
             .unwrap();
 
@@ -1415,20 +1620,19 @@ mod test {
             BridgeModel::Bin(None)
         );
 
-        assert!(find_bridge(&hello_world, Some("rust-cpython")).is_err());
         assert!(find_bridge(&hello_world, Some("pyo3")).is_err());
 
         let pyo3_bin = MetadataCommand::new()
-            .manifest_path(&Path::new("test-crates/pyo3-bin").join("Cargo.toml"))
+            .manifest_path(Path::new("test-crates/pyo3-bin").join("Cargo.toml"))
             .exec()
             .unwrap();
         assert!(matches!(
             find_bridge(&pyo3_bin, Some("bin")).unwrap(),
-            BridgeModel::Bin(Some((..)))
+            BridgeModel::Bin(Some(_))
         ));
         assert!(matches!(
             find_bridge(&pyo3_bin, None).unwrap(),
-            BridgeModel::Bin(Some(..))
+            BridgeModel::Bin(Some(_))
         ));
     }
 

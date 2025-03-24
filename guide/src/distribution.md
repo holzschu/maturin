@@ -43,7 +43,7 @@ include = [{ path = "path/**/*", format = "sdist" }]
 
 For portability reasons, native python modules on linux must only dynamically link a set of very few libraries which are installed basically everywhere, hence the name manylinux.
 The pypa offers special docker images and a tool called [auditwheel](https://github.com/pypa/auditwheel/) to ensure compliance with the [manylinux rules](https://peps.python.org/pep-0599/#the-manylinux2014-policy)).
-If you want to publish widely usable wheels for linux pypi, **you need to use a manylinux docker image** or [build with zig](#use-zig).
+If you want to publish widely usable wheels for linux pypi, **you need to use a manylinux docker image or [build with zig](#use-zig)**.
 
 The Rust compiler since version 1.64 [requires at least glibc 2.17](https://blog.rust-lang.org/2022/08/01/Increasing-glibc-kernel-requirements.html), so you need to use at least manylinux2014.
 For publishing, we recommend enforcing the same manylinux version as the image with the manylinux flag, e.g. use `--manylinux 2014` if you are building in `quay.io/pypa/manylinux2014_x86_64`.
@@ -51,13 +51,13 @@ The [PyO3/maturin-action](https://github.com/PyO3/maturin-action) github action 
 
 maturin contains a reimplementation of auditwheel automatically checks the generated library and gives the wheel the proper platform tag.
 
-* If your system's glibc is too new, it will assign the `linux` tag.
-* If you link other shared libraries, maturin will try to bundle them within the wheel, note that this requires [patchelf](https://github.com/NixOS/patchelf), 
+- If your system's glibc is too new, it will assign the `linux` tag.
+- If you link other shared libraries, maturin will try to bundle them within the wheel, note that this requires [patchelf](https://github.com/NixOS/patchelf),
   it can be installed along with maturin from PyPI: `pip install maturin[patchelf]`.
 
 You can also manually disable those checks and directly use native linux target with `--manylinux off`.
 
-For full manylinux compliance you need to compile in a CentOS docker container. The [pyo3/maturin](https://ghcr.io/pyo3/maturin) image is based on the manylinux2010 image,
+For full manylinux compliance you need to compile in a CentOS docker container. The [pyo3/maturin](https://ghcr.io/pyo3/maturin) image is based on the manylinux2014 image,
 and passes arguments to the `maturin` binary. You can use it like this:
 
 ```
@@ -65,9 +65,8 @@ docker run --rm -v $(pwd):/io ghcr.io/pyo3/maturin build --release  # or other m
 ```
 
 Note that this image is very basic and only contains python, maturin and stable Rust. If you need additional tools, you can run commands inside the manylinux container.
-See [konstin/complex-manylinux-maturin-docker](https://github.com/konstin/complex-manylinux-maturin-docker) for a small educational example 
+See [konstin/complex-manylinux-maturin-docker](https://github.com/konstin/complex-manylinux-maturin-docker) for a small educational example
 or [nanoporetech/fast-ctc-decode](https://github.com/nanoporetech/fast-ctc-decode/blob/b226ea0f2b2f4f474eff47349703d57d2ea4801b/.github/workflows/publish.yml) for a real world setup.
-
 
 ```
 Usage: maturin build [OPTIONS] [ARGS]...
@@ -77,9 +76,6 @@ Arguments:
           Rustc flags
 
 Options:
-  -r, --release
-          Build artifacts in release mode, with optimizations
-
       --strip
           Strip the library for minimum file size
 
@@ -89,20 +85,16 @@ Options:
       --compatibility [<compatibility>...]
           Control the platform tag on linux.
 
-          Options are `manylinux` tags (for example `manylinux2014`/`manylinux_2_24`) or `musllinux`
-          tags (for example `musllinux_1_2`) and `linux` for the native linux tag.
+          Options are `manylinux` tags (for example `manylinux2014`/`manylinux_2_24`) or `musllinux` tags (for example `musllinux_1_2`) and `linux` for the native linux tag.
 
-          Note that `manylinux1` and `manylinux2010` is unsupported by the rust compiler. Wheels
-          with the native `linux` tag will be rejected by pypi, unless they are separately validated
-          by `auditwheel`.
+          Note that `manylinux1` and `manylinux2010` is unsupported by the rust compiler. Wheels with the native `linux` tag will be rejected by pypi, unless they are separately validated by `auditwheel`.
 
           The default is the lowest compatible `manylinux` tag, or plain `linux` if nothing matched
 
           This option is ignored on all non-linux platforms
 
   -i, --interpreter [<INTERPRETER>...]
-          The python versions to build wheels for, given as the executables of interpreters such as
-          `python3.9` or `/usr/bin/python3.8`
+          The python versions to build wheels for, given as the executables of interpreters such as `python3.9` or `/usr/bin/python3.8`
 
   -f, --find-interpreter
           Find interpreters from the host machine
@@ -110,14 +102,18 @@ Options:
   -b, --bindings <BINDINGS>
           Which kind of bindings to use
 
-          [possible values: pyo3, pyo3-ffi, rust-cpython, cffi, uniffi, bin]
+          [possible values: pyo3, pyo3-ffi, cffi, uniffi, bin]
 
   -o, --out <OUT>
-          The directory to store the built wheels in. Defaults to a new "wheels" directory in the
-          project's target directory
+          The directory to store the built wheels in. Defaults to a new "wheels" directory in the project's target directory
 
-      --skip-auditwheel
-          Don't check for manylinux compliance
+      --auditwheel <AUDITWHEEL>
+          Audit wheel for manylinux compliance
+
+          Possible values:
+          - repair: Audit and repair wheel for manylinux compliance
+          - check:  Check wheel for manylinux compliance, but do not repair
+          - skip:   Don't check for manylinux compliance
 
       --zig
           For manylinux targets, use zig to ensure compliance for the chosen manylinux version
@@ -129,32 +125,6 @@ Options:
   -q, --quiet
           Do not print cargo log messages
 
-  -j, --jobs <N>
-          Number of parallel jobs, defaults to # of CPUs
-
-      --profile <PROFILE-NAME>
-          Build artifacts with the specified Cargo profile
-
-  -F, --features <FEATURES>
-          Space or comma separated list of features to activate
-
-      --all-features
-          Activate all available features
-
-      --no-default-features
-          Do not activate the `default` feature
-
-      --target <TRIPLE>
-          Build for the target triple
-
-          [env: CARGO_BUILD_TARGET=]
-
-      --target-dir <DIRECTORY>
-          Directory for all generated artifacts
-
-  -m, --manifest-path <PATH>
-          Path to Cargo.toml
-
       --ignore-rust-version
           Ignore `rust-version` specification in packages
 
@@ -164,6 +134,53 @@ Options:
       --color <WHEN>
           Coloring: auto, always, never
 
+      --config <KEY=VALUE>
+          Override a configuration value (unstable)
+
+  -Z <FLAG>
+          Unstable (nightly-only) flags to Cargo, see 'cargo -Z help' for details
+
+      --future-incompat-report
+          Outputs a future incompatibility report at the end of the build (unstable)
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Compilation Options:
+  -r, --release
+          Build artifacts in release mode, with optimizations
+
+  -j, --jobs <N>
+          Number of parallel jobs, defaults to # of CPUs
+
+      --profile <PROFILE-NAME>
+          Build artifacts with the specified Cargo profile
+
+      --target <TRIPLE>
+          Build for the target triple
+
+          [env: CARGO_BUILD_TARGET=]
+
+      --target-dir <DIRECTORY>
+          Directory for all generated artifacts
+
+      --timings=<FMTS>
+          Timing output formats (unstable) (comma separated): html, json
+
+Feature Selection:
+  -F, --features <FEATURES>
+          Space or comma separated list of features to activate
+
+      --all-features
+          Activate all available features
+
+      --no-default-features
+          Do not activate the `default` feature
+
+Manifest Options:
+  -m, --manifest-path <PATH>
+          Path to Cargo.toml
+
       --frozen
           Require Cargo.lock and cache are up to date
 
@@ -172,21 +189,6 @@ Options:
 
       --offline
           Run without accessing the network
-
-      --config <KEY=VALUE>
-          Override a configuration value (unstable)
-
-  -Z <FLAG>
-          Unstable (nightly-only) flags to Cargo, see 'cargo -Z help' for details
-
-      --timings=<FMTS>
-          Timing output formats (unstable) (comma separated): html, json
-
-      --future-incompat-report
-          Outputs a future incompatibility report at the end of the build (unstable)
-
-  -h, --help
-          Print help (see a summary with '-h')
 ```
 
 ### Cross Compiling
@@ -204,7 +206,7 @@ And [maturin-action](https://github.com/PyO3/maturin-action) makes it easy to do
 ##### Use Zig
 
 Since v0.12.7 maturin added support for linking with [`zig cc`](https://andrewkelley.me/post/zig-cc-powerful-drop-in-replacement-gcc-clang.html),
-compile for  Linux works and is regularly tested on CI, other platforms may also work but aren't tested regularly.
+compile for Linux works and is regularly tested on CI, other platforms may also work but aren't tested regularly.
 
 You can install zig following the [official documentation](https://ziglang.org/download), or install it from PyPI via `pip install ziglang`.
 Then pass `--zig` to maturin `build` or `publish` commands to use it, for example
@@ -216,17 +218,17 @@ maturin build --release --target aarch64-unknown-linux-gnu --zig
 #### Cross-compile to Windows
 
 Pyo3 0.16.5 added an experimental feature `generate-import-lib` enables the user to cross compile
-extension modules for Windows targets without setting the `PYO3_CROSS_LIB_DIR` environment variable 
-or providing any Windows Python library files. 
+extension modules for Windows targets without setting the `PYO3_CROSS_LIB_DIR` environment variable
+or providing any Windows Python library files.
 
 ```toml
 [dependencies]
-pyo3 = { version = "0.19.0", features = ["extension-module", "generate-import-lib"] }
+pyo3 = { version = "0.22.0", features = ["extension-module", "generate-import-lib"] }
 ```
 
-It uses an external [`python3-dll-a`](https://docs.rs/python3-dll-a/latest/python3_dll_a/) crate to 
-generate import libraries for the Python DLL for MinGW-w64 and MSVC compile targets. 
-Note: MSVC targets require LLVM binutils or MSVC build tools to be available on the host system. 
+It uses an external [`python3-dll-a`](https://docs.rs/python3-dll-a/latest/python3_dll_a/) crate to
+generate import libraries for the Python DLL for MinGW-w64 and MSVC compile targets.
+Note: MSVC targets require LLVM binutils or MSVC build tools to be available on the host system.
 More specifically, `python3-dll-a` requires `llvm-dlltool` or `lib.exe` executable to be present in `PATH` when targeting `*-pc-windows-msvc`.
 
 maturin integrates [`cargo-xwin`](https://github.com/messense/cargo-xwin) to enable MSVC targets cross compilation support,
@@ -263,6 +265,15 @@ Options:
   -m, --manifest-path <PATH>
           Path to Cargo.toml
 
+  -v, --verbose...
+          Use verbose output.
+
+          * Default: Show build information and `cargo build` output. * `-v`: Use `cargo build -v`.
+          * `-vv`: Show debug logging and use `cargo build -vv`. * `-vvv`: Show trace logging.
+
+          You can configure fine-grained logging using the `RUST_LOG` environment variable.
+          (<https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives>)
+
   -o, --output <PATH>
           Output path
 
@@ -271,11 +282,12 @@ Options:
       --platform <platform>...
           Platform support
 
-          [default: linux windows macos]
+          [default: linux musllinux windows macos]
 
           Possible values:
           - all:        All
-          - linux:      Linux
+          - manylinux:  Manylinux
+          - musllinux:  Musllinux
           - windows:    Windows
           - macos:      macOS
           - emscripten: Emscripten
@@ -286,6 +298,21 @@ Options:
       --zig
           Use zig to do cross compilation
 
+      --skip-attestation
+          Skip artifact attestation
+
   -h, --help
-          Print help information (use `-h` for a summary)
+          Print help (see a summary with '-h')
 ```
+
+### Using PyPI's trusted publishing
+
+By default, the workflow provided by `generate-ci` will publish the release artifacts to PyPI using API token authentication. However, maturin also supports [trusted publishing (OpenID Connect)](https://docs.pypi.org/trusted-publishers/).
+
+To enable it, modify the `release` action in the generated GitHub workflow file:
+
+- remove `MATURIN_PYPI_TOKEN` from the `env` section to make maturin use trusted publishing
+- add `id-token: write` to the action's `permissions` (see [Configuring OpenID Connect in PyPI](https://docs.github.com/en/actions/deployment/security-hardening-your-deployments/configuring-openid-connect-in-pypi) from GitHub's documentation).
+- if `Environment name: pypi` was set in PyPI, add `environment: pypi`
+
+Make sure to follow the steps listed in [PyPI's documentation](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) to set up your GitHub repository as a trusted publisher in the PyPI project settings before attempting to run the workflow.

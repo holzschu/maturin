@@ -1,9 +1,9 @@
-use crate::build_context::BridgeModel;
 use crate::target::RUST_1_64_0;
 #[cfg(feature = "zig")]
 use crate::PlatformTag;
-use crate::{BuildContext, PythonInterpreter, Target};
+use crate::{BridgeModel, BuildContext, PythonInterpreter, Target};
 use anyhow::{anyhow, bail, Context, Result};
+use cargo_metadata::CrateType;
 use fat_macho::FatWriter;
 use fs_err::{self as fs, File};
 use normpath::PathExt;
@@ -11,16 +11,21 @@ use std::collections::HashMap;
 use std::env;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::str;
-use tracing::{debug, trace};
+use tracing::{debug, instrument, trace};
 
 /// The first version of pyo3 that supports building Windows abi3 wheel
 /// without `PYO3_NO_PYTHON` environment variable
 const PYO3_ABI3_NO_PYTHON_VERSION: (u64, u64, u64) = (0, 16, 4);
 
 /// crate types excluding `bin`, `cdylib` and `proc-macro`
-pub(crate) const LIB_CRATE_TYPES: [&str; 4] = ["lib", "dylib", "rlib", "staticlib"];
+pub(crate) const LIB_CRATE_TYPES: [CrateType; 4] = [
+    CrateType::Lib,
+    CrateType::DyLib,
+    CrateType::RLib,
+    CrateType::StaticLib,
+];
 
 /// A cargo target to build
 #[derive(Debug, Clone)]
@@ -48,7 +53,7 @@ pub fn compile(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
     targets: &[CompileTarget],
-) -> Result<Vec<HashMap<String, BuildArtifact>>> {
+) -> Result<Vec<HashMap<CrateType, BuildArtifact>>> {
     if context.universal2 {
         compile_universal2(context, python_interpreter, targets)
     } else {
@@ -61,7 +66,7 @@ fn compile_universal2(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
     targets: &[CompileTarget],
-) -> Result<Vec<HashMap<String, BuildArtifact>>> {
+) -> Result<Vec<HashMap<CrateType, BuildArtifact>>> {
     let mut aarch64_context = context.clone();
     aarch64_context.target = Target::from_target_triple(Some("aarch64-apple-darwin".to_string()))?;
 
@@ -80,12 +85,12 @@ fn compile_universal2(
         .zip(aarch64_artifacts.iter().zip(&x86_64_artifacts))
     {
         let build_type = if bridge_model.is_bin() {
-            "bin"
+            CrateType::Bin
         } else {
-            "cdylib"
+            CrateType::CDyLib
         };
-        let aarch64_artifact = aarch64_artifact.get(build_type).cloned().ok_or_else(|| {
-            if build_type == "cdylib" {
+        let aarch64_artifact = aarch64_artifact.get(&build_type).cloned().ok_or_else(|| {
+            if build_type == CrateType::CDyLib {
                 anyhow!(
                     "Cargo didn't build an aarch64 cdylib. Did you miss crate-type = [\"cdylib\"] \
                  in the lib section of your Cargo.toml?",
@@ -94,8 +99,8 @@ fn compile_universal2(
                 anyhow!("Cargo didn't build an aarch64 bin.")
             }
         })?;
-        let x86_64_artifact = x86_64_artifact.get(build_type).cloned().ok_or_else(|| {
-            if build_type == "cdylib" {
+        let x86_64_artifact = x86_64_artifact.get(&build_type).cloned().ok_or_else(|| {
+            if build_type == CrateType::CDyLib {
                 anyhow!(
                     "Cargo didn't build a x86_64 cdylib. Did you miss crate-type = [\"cdylib\"] \
                  in the lib section of your Cargo.toml?",
@@ -128,7 +133,7 @@ fn compile_universal2(
             path: PathBuf::from(output_path),
             ..x86_64_artifact
         };
-        result.insert(build_type.to_string(), universal_artifact);
+        result.insert(build_type, universal_artifact);
         universal_artifacts.push(result);
     }
     Ok(universal_artifacts)
@@ -138,19 +143,20 @@ fn compile_targets(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
     targets: &[CompileTarget],
-) -> Result<Vec<HashMap<String, BuildArtifact>>> {
+) -> Result<Vec<HashMap<CrateType, BuildArtifact>>> {
     let mut artifacts = Vec::with_capacity(targets.len());
     for target in targets {
-        artifacts.push(compile_target(context, python_interpreter, target)?);
+        let build_command = cargo_build_command(context, python_interpreter, target)?;
+        artifacts.push(compile_target(context, build_command)?);
     }
     Ok(artifacts)
 }
 
-fn compile_target(
+fn cargo_build_command(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
     compile_target: &CompileTarget,
-) -> Result<HashMap<String, BuildArtifact>> {
+) -> Result<Command> {
     let target = &context.target;
 
     let mut cargo_rustc: cargo_options::Rustc = context.cargo_options.clone().into();
@@ -164,9 +170,9 @@ fn compile_target(
     // Add `--crate-type cdylib` if available
     if compile_target
         .target
-        .kind
+        .crate_types
         .iter()
-        .any(|k| LIB_CRATE_TYPES.contains(&k.as_str()))
+        .any(|crate_type| LIB_CRATE_TYPES.contains(crate_type))
     {
         // `--crate-type` is stable since Rust 1.64.0
         // See https://github.com/rust-lang/cargo/pull/10838
@@ -182,6 +188,7 @@ fn compile_target(
     let mut rustflags = cargo_config2::Config::load_with_cwd(manifest_dir)?
         .rustflags(target_triple)?
         .unwrap_or_default();
+    let original_rustflags = rustflags.flags.clone();
 
     // We need to pass --bin / --lib
     let bridge_model = &compile_target.bridge_model;
@@ -189,10 +196,7 @@ fn compile_target(
         BridgeModel::Bin(..) => {
             cargo_rustc.bin.push(compile_target.target.name.clone());
         }
-        BridgeModel::Cffi
-        | BridgeModel::UniFfi
-        | BridgeModel::Bindings(..)
-        | BridgeModel::BindingsAbi3(..) => {
+        BridgeModel::Cffi | BridgeModel::UniFfi | BridgeModel::PyO3 { .. } => {
             cargo_rustc.lib = true;
             // https://github.com/rust-lang/rust/issues/59302#issue-422994250
             // We must only do this for libraries as it breaks binaries
@@ -212,16 +216,17 @@ fn compile_target(
 
     // https://github.com/PyO3/pyo3/issues/88#issuecomment-337744403
     if target.is_macos() {
-        if let BridgeModel::Bindings(..) | BridgeModel::BindingsAbi3(..) = bridge_model {
+        if let BridgeModel::PyO3 { .. } = bridge_model {
             // Change LC_ID_DYLIB to the final .so name for macOS targets to avoid linking with
             // non-existent library.
             // See https://github.com/PyO3/setuptools-rust/issues/106 for detail
             let module_name = &context.module_name;
-            let so_filename = match bridge_model {
-                BridgeModel::BindingsAbi3(..) => format!("{module_name}.abi3.so"),
-                _ => python_interpreter
+            let so_filename = if bridge_model.is_abi3() {
+                format!("{module_name}.abi3.so")
+            } else {
+                python_interpreter
                     .expect("missing python interpreter for non-abi3 wheel build")
-                    .get_library_name(module_name),
+                    .get_library_name(module_name)
             };
             let macos_dylib_install_name =
                 format!("link-args=-Wl,-install_name,@rpath/{so_filename}");
@@ -273,18 +278,47 @@ fn compile_target(
     }
 
     if context.strip {
+        // https://doc.rust-lang.org/rustc/codegen-options/index.html#strip
         cargo_rustc
             .args
-            .extend(["-C".to_string(), "link-arg=-s".to_string()]);
+            .extend(["-C".to_string(), "strip=symbols".to_string()]);
     }
 
     let mut build_command = if target.is_msvc() && target.cross_compiling() {
         #[cfg(feature = "xwin")]
         {
-            let mut build = cargo_xwin::Rustc::from(cargo_rustc);
+            // Don't use xwin if the Windows MSVC compiler can compile to the target
+            let native_compile = target.host_triple().contains("windows-msvc")
+                && cc::Build::new()
+                    .opt_level(0)
+                    .host(target.host_triple())
+                    .target(target_triple)
+                    .cargo_metadata(false)
+                    .cargo_warnings(false)
+                    .cargo_output(false)
+                    .try_get_compiler()
+                    .is_ok();
+            let force_xwin = env::var("MATURIN_USE_XWIN").ok().as_deref() == Some("1");
+            if !native_compile || force_xwin {
+                println!("🛠️ Using xwin for cross-compiling to {target_triple}");
+                let xwin_options = {
+                    use clap::Parser;
 
-            build.target = vec![target_triple.to_string()];
-            build.build_command()?
+                    // This will populate the default values for the options
+                    // and then override them with cargo-xwin environment variables.
+                    cargo_xwin::XWinOptions::parse_from(Vec::<&str>::new())
+                };
+
+                let mut build = cargo_xwin::Rustc::from(cargo_rustc);
+                build.target = vec![target_triple.to_string()];
+                build.xwin = xwin_options;
+                build.build_command()?
+            } else {
+                if target.user_specified {
+                    cargo_rustc.target = vec![target_triple.to_string()];
+                }
+                cargo_rustc.command()
+            }
         }
         #[cfg(not(feature = "xwin"))]
         {
@@ -303,6 +337,7 @@ fn compile_target(
                     build.target = vec![target_triple.to_string()];
                 }
             } else {
+                println!("🛠️ Using zig for cross-compiling to {target_triple}");
                 build.enable_zig_ar = true;
                 let zig_triple = if target.is_linux() && !target.is_musl_libc() {
                     match context.platform_tag.iter().find(|tag| tag.is_manylinux()) {
@@ -349,11 +384,11 @@ fn compile_target(
         // but forwarding stderr is still useful in case there some non-json error
         .stderr(Stdio::inherit());
 
-    if !rustflags.flags.is_empty() {
+    if !rustflags.flags.is_empty() && rustflags.flags != original_rustflags {
         build_command.env("CARGO_ENCODED_RUSTFLAGS", rustflags.encode()?);
     }
 
-    if let BridgeModel::BindingsAbi3(_, _) = bridge_model {
+    if bridge_model.is_abi3() {
         let is_pypy_or_graalpy = python_interpreter
             .map(|p| p.interpreter_kind.is_pypy() || p.interpreter_kind.is_graalpy())
             .unwrap_or(false);
@@ -372,10 +407,7 @@ fn compile_target(
     if let Some(interpreter) = python_interpreter {
         // Target python interpreter isn't runnable when cross compiling
         if interpreter.runnable {
-            if bridge_model.is_bindings("pyo3")
-                || bridge_model.is_bindings("pyo3-ffi")
-                || matches!(bridge_model, BridgeModel::BindingsAbi3(_, _))
-            {
+            if bridge_model.is_pyo3() {
                 debug!(
                     "Setting PYO3_PYTHON to {}",
                     interpreter.executable.display()
@@ -388,15 +420,9 @@ fn compile_target(
                     );
             }
 
-            // rust-cpython, and legacy pyo3 versions
+            // and legacy pyo3 versions
             build_command.env("PYTHON_SYS_EXECUTABLE", &interpreter.executable);
-        } else if (bridge_model.is_bindings("pyo3")
-            || bridge_model.is_bindings("pyo3-ffi")
-            || (matches!(bridge_model, BridgeModel::BindingsAbi3(_, _))
-                && (interpreter.interpreter_kind.is_pypy()
-                    || interpreter.interpreter_kind.is_graalpy())))
-            && env::var_os("PYO3_CONFIG_FILE").is_none()
-        {
+        } else if bridge_model.is_pyo3() && env::var_os("PYO3_CONFIG_FILE").is_none() {
             let pyo3_config = interpreter.pyo3_config_file();
             let maturin_target_dir = context.target_dir.join("maturin");
             let config_file = maturin_target_dir.join(format!(
@@ -404,12 +430,17 @@ fn compile_target(
                 target_triple, interpreter.major, interpreter.minor
             ));
             fs::create_dir_all(&maturin_target_dir)?;
-            fs::write(&config_file, pyo3_config).with_context(|| {
-                format!(
-                    "Failed to create pyo3 config file at '{}'",
-                    config_file.display()
-                )
-            })?;
+            // We don't want to rewrite the file every time as that will make cargo
+            // trigger a rebuild of the project every time
+            let existing_pyo3_config = fs::read_to_string(&config_file).unwrap_or_default();
+            if pyo3_config != existing_pyo3_config {
+                fs::write(&config_file, pyo3_config).with_context(|| {
+                    format!(
+                        "Failed to create pyo3 config file at '{}'",
+                        config_file.display()
+                    )
+                })?;
+            }
             let abs_config_file = config_file.normalize()?.into_path_buf();
             build_command.env("PYO3_CONFIG_FILE", abs_config_file);
         }
@@ -419,8 +450,8 @@ fn compile_target(
         build_command.env("PYO3_CROSS_LIB_DIR", lib_dir);
     }
 
-    // Set default macOS deployment target version
-    if target.is_macos() && env::var_os("MACOSX_DEPLOYMENT_TARGET").is_none() {
+    // Set default macOS deployment target version for non-editable builds
+    if !context.editable && target.is_macos() && env::var_os("MACOSX_DEPLOYMENT_TARGET").is_none() {
         use crate::build_context::rustc_macosx_target_version;
 
         let target_config = context
@@ -444,9 +475,19 @@ fn compile_target(
         };
         build_command.env("MACOSX_DEPLOYMENT_TARGET", deployment_target);
     }
+    Ok(build_command)
+}
 
+fn compile_target(
+    context: &BuildContext,
+    mut build_command: Command,
+) -> Result<HashMap<CrateType, BuildArtifact>> {
     debug!("Running {:?}", build_command);
 
+    let using_cross = build_command
+        .get_program()
+        .to_string_lossy()
+        .starts_with("cross");
     let mut cargo_build = build_command
         .spawn()
         .context("Failed to run `cargo rustc`")?;
@@ -494,8 +535,18 @@ fn compile_target(
                         .into_iter()
                         .zip(artifact.filenames);
                     for (crate_type, filename) in tuples {
+                        let path = if using_cross && filename.starts_with("/target") {
+                            // Convert cross target path in docker back to path on host
+                            context
+                                .cargo_metadata
+                                .target_directory
+                                .join(filename.strip_prefix("/target").unwrap())
+                                .into_std_path_buf()
+                        } else {
+                            filename.into()
+                        };
                         let artifact = BuildArtifact {
-                            path: filename.into(),
+                            path,
                             linked_paths: Vec::new(),
                         };
                         artifacts.insert(crate_type, artifact);
@@ -522,7 +573,7 @@ fn compile_target(
 
     // Add linked_paths to build artifacts
     for artifact in artifacts.values_mut() {
-        artifact.linked_paths = linked_paths.clone();
+        artifact.linked_paths.clone_from(&linked_paths);
     }
 
     let status = cargo_build
@@ -547,6 +598,7 @@ fn compile_target(
 /// to import the module with error if it's missing or named incorrectly
 ///
 /// Currently the check is only run on linux, macOS and Windows
+#[instrument(skip_all)]
 pub fn warn_missing_py_init(artifact: &Path, module_name: &str) -> Result<()> {
     let py_init = format!("PyInit_{module_name}");
     let mut fd = File::open(artifact)?;

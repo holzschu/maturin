@@ -8,9 +8,9 @@ classifiers = [
     "Programming Language :: Python",
     "Programming Language :: Rust"
 ]
+dynamic = ["version"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
 module-name = "pyo3_mixed_implicit.some_rust.rust"
 python-source = "python"
-

@@ -2,7 +2,7 @@
 use crate::project_layout::ProjectLayout;
 use crate::target::Os;
 use crate::{
-    pyproject_toml::Format, BridgeModel, Metadata21, PyProjectToml, PythonInterpreter, Target,
+    pyproject_toml::Format, BridgeModel, Metadata24, PyProjectToml, PythonInterpreter, Target,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -10,27 +10,31 @@ use base64::Engine;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use fs_err as fs;
+#[cfg(unix)]
+use fs_err::os::unix::fs::OpenOptionsExt;
 use fs_err::File;
+#[cfg(unix)]
+use fs_err::OpenOptions;
 use ignore::overrides::Override;
 use ignore::WalkBuilder;
 use indexmap::IndexMap;
+use itertools::Itertools;
 use normpath::PathExt as _;
+use same_file::is_same_file;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-#[cfg(unix)]
-use std::fs::OpenOptions;
 use std::io;
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::str;
 use tempfile::{tempdir, TempDir};
-use tracing::debug;
+use tracing::{debug, instrument};
 use zip::{self, DateTime, ZipWriter};
 
 /// Allows writing the module to a wheel or add it directly to the virtualenv
@@ -38,18 +42,28 @@ pub trait ModuleWriter {
     /// Adds a directory relative to the module base path
     fn add_directory(&mut self, path: impl AsRef<Path>) -> Result<()>;
 
-    /// Adds a file with bytes as content in target relative to the module base path
-    fn add_bytes(&mut self, target: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
+    /// Adds a file with bytes as content in target relative to the module base path.
+    ///
+    /// For generated files, `source` is `None`.
+    fn add_bytes(
+        &mut self,
+        target: impl AsRef<Path>,
+        source: Option<&Path>,
+        bytes: &[u8],
+    ) -> Result<()> {
         debug!("Adding {}", target.as_ref().display());
         // 0o644 is the default from the zip crate
-        self.add_bytes_with_permissions(target, bytes, 0o644)
+        self.add_bytes_with_permissions(target, source, bytes, 0o644)
     }
 
     /// Adds a file with bytes as content in target relative to the module base path while setting
     /// the given unix permissions
+    ///
+    /// For generated files, `source` is `None`.
     fn add_bytes_with_permissions(
         &mut self,
         target: impl AsRef<Path>,
+        source: Option<&Path>,
         bytes: &[u8],
         permissions: u32,
     ) -> Result<()>;
@@ -59,7 +73,7 @@ pub trait ModuleWriter {
         self.add_file_with_permissions(target, source, 0o644)
     }
 
-    /// Copies the source file the the target path relative to the module base path while setting
+    /// Copies the source file the target path relative to the module base path while setting
     /// the given unix permissions
     fn add_file_with_permissions(
         &mut self,
@@ -75,7 +89,7 @@ pub trait ModuleWriter {
         let mut file = File::open(source).context(read_failed_context.clone())?;
         let mut buffer = Vec::new();
         file.read_to_end(&mut buffer).context(read_failed_context)?;
-        self.add_bytes_with_permissions(target, &buffer, permissions)
+        self.add_bytes_with_permissions(target, Some(source), &buffer, permissions)
             .context(format!("Failed to write to {}", target.display()))?;
         Ok(())
     }
@@ -85,6 +99,7 @@ pub trait ModuleWriter {
 pub struct PathWriter {
     base_path: PathBuf,
     record: Vec<(String, String, usize)>,
+    file_tracker: FileTracker,
 }
 
 impl PathWriter {
@@ -101,6 +116,7 @@ impl PathWriter {
         Ok(PathWriter {
             base_path,
             record: Vec::new(),
+            file_tracker: FileTracker::default(),
         })
     }
 
@@ -109,6 +125,7 @@ impl PathWriter {
         Self {
             base_path: path.as_ref().to_path_buf(),
             record: Vec::new(),
+            file_tracker: FileTracker::default(),
         }
     }
 
@@ -126,10 +143,10 @@ impl PathWriter {
     }
 
     /// Writes the RECORD file after everything else has been written
-    pub fn write_record(self, metadata21: &Metadata21) -> Result<()> {
+    pub fn write_record(self, metadata24: &Metadata24) -> Result<()> {
         let record_file = self
             .base_path
-            .join(metadata21.get_dist_info_dir())
+            .join(metadata24.get_dist_info_dir())
             .join("RECORD");
         let mut buffer = File::create(&record_file).context(format!(
             "Failed to create a file at {}",
@@ -167,10 +184,16 @@ impl ModuleWriter for PathWriter {
     fn add_bytes_with_permissions(
         &mut self,
         target: impl AsRef<Path>,
+        source: Option<&Path>,
         bytes: &[u8],
-        _permissions: u32,
+        #[cfg_attr(target_os = "windows", allow(unused_variables))] permissions: u32,
     ) -> Result<()> {
         let path = self.base_path.join(&target);
+
+        if !self.file_tracker.add_file(target.as_ref(), source)? {
+            // Ignore duplicate files.
+            return Ok(());
+        }
 
         // We only need to set the executable bit on unix
         let mut file = {
@@ -180,7 +203,7 @@ impl ModuleWriter for PathWriter {
                     .create(true)
                     .write(true)
                     .truncate(true)
-                    .mode(_permissions)
+                    .mode(permissions)
                     .open(&path)
             }
             #[cfg(target_os = "windows")]
@@ -210,7 +233,8 @@ pub struct WheelWriter {
     record: Vec<(String, String, usize)>,
     record_file: PathBuf,
     wheel_path: PathBuf,
-    excludes: Option<Override>,
+    file_tracker: FileTracker,
+    excludes: Override,
 }
 
 impl ModuleWriter for WheelWriter {
@@ -221,6 +245,7 @@ impl ModuleWriter for WheelWriter {
     fn add_bytes_with_permissions(
         &mut self,
         target: impl AsRef<Path>,
+        source: Option<&Path>,
         bytes: &[u8],
         permissions: u32,
     ) -> Result<()> {
@@ -228,6 +253,12 @@ impl ModuleWriter for WheelWriter {
         if self.exclude(target) {
             return Ok(());
         }
+
+        if !self.file_tracker.add_file(target, source)? {
+            // Ignore duplicate files.
+            return Ok(());
+        }
+
         // The zip standard mandates using unix style paths
         let target = target.to_str().unwrap().replace('\\', "/");
 
@@ -239,7 +270,7 @@ impl ModuleWriter for WheelWriter {
             zip::CompressionMethod::Deflated
         };
 
-        let mut options = zip::write::FileOptions::default()
+        let mut options = zip::write::SimpleFileOptions::default()
             .unix_permissions(permissions)
             .compression_method(compression_method);
         let mtime = self.mtime().ok();
@@ -264,14 +295,14 @@ impl WheelWriter {
     pub fn new(
         tag: &str,
         wheel_dir: &Path,
-        metadata21: &Metadata21,
+        metadata24: &Metadata24,
         tags: &[String],
-        excludes: Option<Override>,
+        excludes: Override,
     ) -> Result<WheelWriter> {
         let wheel_path = wheel_dir.join(format!(
             "{}-{}-{}.whl",
-            metadata21.get_distribution_escaped(),
-            metadata21.get_version_escaped(),
+            metadata24.get_distribution_escaped(),
+            metadata24.get_version_escaped(),
             tag
         ));
 
@@ -280,12 +311,13 @@ impl WheelWriter {
         let mut builder = WheelWriter {
             zip: ZipWriter::new(file),
             record: Vec::new(),
-            record_file: metadata21.get_dist_info_dir().join("RECORD"),
+            record_file: metadata24.get_dist_info_dir().join("RECORD"),
             wheel_path,
+            file_tracker: FileTracker::default(),
             excludes,
         };
 
-        write_dist_info(&mut builder, metadata21, tags)?;
+        write_dist_info(&mut builder, metadata24, tags)?;
 
         Ok(builder)
     }
@@ -294,7 +326,7 @@ impl WheelWriter {
     pub fn add_pth(
         &mut self,
         project_layout: &ProjectLayout,
-        metadata21: &Metadata21,
+        metadata24: &Metadata24,
     ) -> Result<()> {
         if project_layout.python_module.is_some() || !project_layout.python_packages.is_empty() {
             let absolute_path = project_layout
@@ -302,16 +334,16 @@ impl WheelWriter {
                 .normalize()
                 .with_context(|| {
                     format!(
-                        "failed to normalize path `{}`",
+                        "failed to normalize python dir path `{}`",
                         project_layout.python_dir.display()
                     )
                 })?
                 .into_path_buf();
             if let Some(python_path) = absolute_path.to_str() {
-                let name = metadata21.get_distribution_escaped();
+                let name = metadata24.get_distribution_escaped();
                 let target = format!("{name}.pth");
                 debug!("Adding {} from {}", target, python_path);
-                self.add_bytes(target, python_path.as_bytes())?;
+                self.add_bytes(target, None, python_path.as_bytes())?;
             } else {
                 eprintln!("⚠️ source code path contains non-Unicode sequences, editable installs may not work.");
             }
@@ -321,11 +353,7 @@ impl WheelWriter {
 
     /// Returns `true` if the given path should be excluded
     fn exclude(&self, path: impl AsRef<Path>) -> bool {
-        if let Some(excludes) = &self.excludes {
-            excludes.matched(path.as_ref(), false).is_whitelist()
-        } else {
-            false
-        }
+        self.excludes.matched(path.as_ref(), false).is_whitelist()
     }
 
     /// Returns a DateTime representing the value SOURCE_DATE_EPOCH environment variable
@@ -351,7 +379,8 @@ impl WheelWriter {
             zip::CompressionMethod::Deflated
         };
 
-        let mut options = zip::write::FileOptions::default().compression_method(compression_method);
+        let mut options =
+            zip::write::SimpleFileOptions::default().compression_method(compression_method);
         let mtime = self.mtime().ok();
         if let Some(mtime) = mtime {
             options = options.last_modified_time(mtime);
@@ -375,10 +404,10 @@ impl WheelWriter {
 
 /// Creates a .tar.gz archive containing the source distribution
 pub struct SDistWriter {
-    tar: tar::Builder<GzEncoder<File>>,
+    tar: tar::Builder<GzEncoder<Vec<u8>>>,
     path: PathBuf,
-    files: HashSet<PathBuf>,
-    excludes: Option<Override>,
+    file_tracker: FileTracker,
+    excludes: Override,
 }
 
 impl ModuleWriter for SDistWriter {
@@ -389,6 +418,7 @@ impl ModuleWriter for SDistWriter {
     fn add_bytes_with_permissions(
         &mut self,
         target: impl AsRef<Path>,
+        source: Option<&Path>,
         bytes: &[u8],
         permissions: u32,
     ) -> Result<()> {
@@ -397,8 +427,8 @@ impl ModuleWriter for SDistWriter {
             return Ok(());
         }
 
-        if self.files.contains(target) {
-            // Ignore duplicate files
+        if !self.file_tracker.add_file(target, source)? {
+            // Ignore duplicate files.
             return Ok(());
         }
 
@@ -413,7 +443,6 @@ impl ModuleWriter for SDistWriter {
                 bytes.len(),
                 target.display()
             ))?;
-        self.files.insert(target.to_path_buf());
         Ok(())
     }
 
@@ -423,19 +452,12 @@ impl ModuleWriter for SDistWriter {
             return Ok(());
         }
         let target = target.as_ref();
-        if source == self.path {
-            eprintln!(
-                "⚠️  Warning: Attempting to include the sdist output tarball {} into itself! Check 'cargo package --list' output.",
-                source.display()
-            );
+        if !self.file_tracker.add_file(target, Some(source))? {
+            // Ignore duplicate files.
             return Ok(());
         }
-        if self.files.contains(target) {
-            // Ignore duplicate files
-            return Ok(());
-        }
-        debug!("Adding {} from {}", target.display(), source.display());
 
+        debug!("Adding {} from {}", target.display(), source.display());
         self.tar
             .append_path_with_name(source, target)
             .context(format!(
@@ -443,7 +465,6 @@ impl ModuleWriter for SDistWriter {
                 source.display(),
                 target.display(),
             ))?;
-        self.files.insert(target.to_path_buf());
         Ok(())
     }
 }
@@ -452,40 +473,97 @@ impl SDistWriter {
     /// Create a source distribution .tar.gz which can be subsequently expanded
     pub fn new(
         wheel_dir: impl AsRef<Path>,
-        metadata21: &Metadata21,
-        excludes: Option<Override>,
+        metadata24: &Metadata24,
+        excludes: Override,
     ) -> Result<Self, io::Error> {
-        let path = wheel_dir.as_ref().join(format!(
-            "{}-{}.tar.gz",
-            &metadata21.get_distribution_escaped(),
-            &metadata21.get_version_escaped()
-        ));
+        let path = wheel_dir
+            .as_ref()
+            .normalize()?
+            .join(format!(
+                "{}-{}.tar.gz",
+                &metadata24.get_distribution_escaped(),
+                &metadata24.get_version_escaped()
+            ))
+            .into_path_buf();
 
-        let tar_gz = File::create(&path)?;
-        let enc = GzEncoder::new(tar_gz, Compression::default());
+        let enc = GzEncoder::new(Vec::new(), Compression::default());
         let tar = tar::Builder::new(enc);
 
         Ok(Self {
             tar,
             path,
-            files: HashSet::new(),
+            file_tracker: FileTracker::default(),
             excludes,
         })
     }
 
     /// Returns `true` if the given path should be excluded
     fn exclude(&self, path: impl AsRef<Path>) -> bool {
-        if let Some(excludes) = &self.excludes {
-            excludes.matched(path.as_ref(), false).is_whitelist()
-        } else {
-            false
-        }
+        self.excludes.matched(path.as_ref(), false).is_whitelist()
     }
 
     /// Finished the .tar.gz archive
-    pub fn finish(mut self) -> Result<PathBuf, io::Error> {
-        self.tar.finish()?;
+    pub fn finish(self) -> Result<PathBuf, io::Error> {
+        let archive = self.tar.into_inner()?;
+        fs::write(&self.path, archive.finish()?)?;
         Ok(self.path)
+    }
+}
+
+/// Keep track of which files we added from where, so we can skip duplicate files and error when
+/// adding conflicting files.
+///
+/// The wrapped type contains as key the path added to the archive and as value the originating path
+/// on the file system or `None` for generated files.
+#[derive(Default)]
+struct FileTracker(HashMap<PathBuf, Option<PathBuf>>);
+
+impl FileTracker {
+    /// Returns `true` if the file should be added, `false` if an identical file was already added
+    /// (skip) and an error if a different file was already added.
+    fn add_file(&mut self, target: &Path, source: Option<&Path>) -> Result<bool> {
+        let Some(previous_source) = self
+            .0
+            .insert(target.to_path_buf(), source.map(|path| path.to_path_buf()))
+        else {
+            // The path doesn't exist in the archive yet.
+            return Ok(true);
+        };
+        match (previous_source, source) {
+            (None, None) => {
+                bail!(
+                    "Generated file {} was already added, can't add it again",
+                    target.display()
+                );
+            }
+            (Some(previous_source), None) => {
+                bail!(
+                    "File {} was already added from {}, can't overwrite with generated file",
+                    target.display(),
+                    previous_source.display()
+                )
+            }
+            (None, Some(source)) => {
+                bail!(
+                    "Generated file {} was already added, can't overwrite it with {}",
+                    target.display(),
+                    source.display()
+                );
+            }
+            (Some(previous_source), Some(source)) => {
+                if is_same_file(source, &previous_source).unwrap_or(false) {
+                    // Ignore identical duplicate files
+                    Ok(false)
+                } else {
+                    bail!(
+                        "File {} was already added from {}, can't added it from {}",
+                        target.display(),
+                        previous_source.display(),
+                        source.display()
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -519,15 +597,17 @@ fn entry_points_txt(
 }
 
 /// Glue code that exposes `lib`.
-fn cffi_init_file() -> &'static str {
-    r#"__all__ = ["lib", "ffi"]
+fn cffi_init_file(cffi_module_file_name: &str) -> String {
+    format!(
+        r#"__all__ = ["lib", "ffi"]
 
 import os
 from .ffi import ffi
 
-lib = ffi.dlopen(os.path.join(os.path.dirname(__file__), 'native.so'))
+lib = ffi.dlopen(os.path.join(os.path.dirname(__file__), '{cffi_module_file_name}'))
 del os
 "#
+    )
 }
 
 /// Wraps some boilerplate around error handling when calling python
@@ -553,18 +633,24 @@ fn cffi_header(crate_dir: &Path, target_dir: &Path, tempdir: &TempDir) -> Result
     } else {
         if crate_dir.join("cbindgen.toml").is_file() {
             eprintln!(
-                "💼 Using the existing cbindgen.toml configuration. \n\
-                 💼 Enforcing the following settings: \n   \
+                "💼 Using the existing cbindgen.toml configuration.\n\
+                 💼 Enforcing the following settings:\n   \
                  - language = \"C\" \n   \
-                 - no_includes = true \n   \
-                 - no include_guard \t (directives are not yet supported) \n   \
-                 - no defines       \t (directives are not yet supported)"
+                 - no_includes = true, sys_includes = []\n     \
+                   (#include is not yet supported by CFFI)\n   \
+                 - defines = [], include_guard = None, pragma_once = false, cpp_compat = false\n     \
+                   (#define, #ifdef, etc. is not yet supported by CFFI)\n"
             );
         }
 
         let mut config = cbindgen::Config::from_root_or_default(crate_dir);
+        config.language = cbindgen::Language::C;
+        config.no_includes = true;
+        config.sys_includes = Vec::new();
         config.defines = HashMap::new();
         config.include_guard = None;
+        config.pragma_once = false;
+        config.cpp_compat = false;
 
         let bindings = cbindgen::Builder::new()
             .with_config(config)
@@ -707,8 +793,31 @@ fn handle_cffi_call_result(
     }
 }
 
+// Extract the shared object from a AIX big library archive
+fn unpack_big_archive(target: &Target, artifact: &Path, temp_dir_path: &Path) -> Result<PathBuf> {
+    // Newer rust generates archived dylibs on AIX, as shared
+    // libraries are typically archived on the platform.
+    if target.cross_compiling() {
+        bail!("can't unpack big archive format while cross_compiling")
+    }
+    debug!("Unpacking archive {}", artifact.display());
+    let mut ar_command = Command::new("ar");
+    ar_command
+        .current_dir(temp_dir_path)
+        .arg("-X64")
+        .arg("x")
+        .arg(artifact);
+    let status = ar_command.status().expect("Failed to run ar");
+    if !status.success() {
+        bail!(r#"ar finished with "{}": `{:?}`"#, status, ar_command,)
+    }
+    let unpacked_artifact = temp_dir_path.join(artifact.with_extension("so").file_name().unwrap());
+    Ok(unpacked_artifact)
+}
+
 /// Copies the shared library into the module, which is the only extra file needed with bindings
 #[allow(clippy::too_many_arguments)]
+#[instrument(skip_all)]
 pub fn write_bindings_module(
     writer: &mut impl ModuleWriter,
     project_layout: &ProjectLayout,
@@ -736,6 +845,28 @@ pub fn write_bindings_module(
         let python_interpreter =
             python_interpreter.expect("A python interpreter is required for non-abi3 build");
         python_interpreter.get_library_name(ext_name)
+    };
+
+    let artifact_is_big_ar =
+        target.is_aix() && artifact.extension().unwrap_or(OsStr::new(" ")) == OsStr::new("a");
+    let temp_dir = if artifact_is_big_ar {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+    let artifact_buff = if artifact_is_big_ar {
+        Some(unpack_big_archive(
+            target,
+            artifact,
+            temp_dir.as_ref().unwrap().path(),
+        )?)
+    } else {
+        None
+    };
+    let artifact = if artifact_is_big_ar {
+        artifact_buff.as_ref().unwrap()
+    } else {
+        artifact
     };
 
     if !editable {
@@ -768,7 +899,8 @@ pub fn write_bindings_module(
         writer.add_directory(&module)?;
         // Reexport the shared library as if it were the top level module
         writer.add_bytes(
-            &module.join("__init__.py"),
+            module.join("__init__.py"),
+            None,
             format!(
                 r#"from .{ext_name} import *
 
@@ -781,10 +913,10 @@ if hasattr({ext_name}, "__all__"):
         let type_stub = project_layout.rust_module.join(format!("{ext_name}.pyi"));
         if type_stub.exists() {
             eprintln!("📖 Found type stub file at {ext_name}.pyi");
-            writer.add_file(&module.join("__init__.pyi"), type_stub)?;
-            writer.add_bytes(&module.join("py.typed"), b"")?;
+            writer.add_file(module.join("__init__.pyi"), type_stub)?;
+            writer.add_bytes(module.join("py.typed"), None, b"")?;
         }
-        writer.add_file_with_permissions(&module.join(so_filename), artifact, 0o755)?;
+        writer.add_file_with_permissions(module.join(so_filename), artifact, 0o755)?;
     }
 
     Ok(())
@@ -794,6 +926,7 @@ if hasattr({ext_name}, "__all__"):
 #[allow(clippy::too_many_arguments)]
 pub fn write_cffi_module(
     writer: &mut impl ModuleWriter,
+    target: &Target,
     project_layout: &ProjectLayout,
     crate_dir: &Path,
     target_dir: &Path,
@@ -810,18 +943,28 @@ pub fn write_cffi_module(
             .context("Failed to add the python module to the package")?;
     }
 
+    let cffi_module_file_name = {
+        let extension_name = &project_layout.extension_name;
+        // https://cffi.readthedocs.io/en/stable/embedding.html#issues-about-using-the-so
+        match target.target_os() {
+            Os::Macos => format!("lib{extension_name}.dylib"),
+            Os::Windows => format!("{extension_name}.dll"),
+            _ => format!("lib{extension_name}.so"),
+        }
+    };
     let module;
     if let Some(python_module) = &project_layout.python_module {
         if editable {
             let base_path = python_module.join(&project_layout.extension_name);
             fs::create_dir_all(&base_path)?;
-            let target = base_path.join("native.so");
+            let target = base_path.join(&cffi_module_file_name);
             fs::copy(artifact, &target).context(format!(
                 "Failed to copy {} to {}",
                 artifact.display(),
                 target.display()
             ))?;
-            File::create(base_path.join("__init__.py"))?.write_all(cffi_init_file().as_bytes())?;
+            File::create(base_path.join("__init__.py"))?
+                .write_all(cffi_init_file(&cffi_module_file_name).as_bytes())?;
             File::create(base_path.join("ffi.py"))?.write_all(cffi_declarations.as_bytes())?;
         }
 
@@ -841,15 +984,19 @@ pub fn write_cffi_module(
             .join(format!("{module_name}.pyi"));
         if type_stub.exists() {
             eprintln!("📖 Found type stub file at {module_name}.pyi");
-            writer.add_file(&module.join("__init__.pyi"), type_stub)?;
-            writer.add_bytes(&module.join("py.typed"), b"")?;
+            writer.add_file(module.join("__init__.pyi"), type_stub)?;
+            writer.add_bytes(module.join("py.typed"), None, b"")?;
         }
     };
 
     if !editable || project_layout.python_module.is_none() {
-        writer.add_bytes(&module.join("__init__.py"), cffi_init_file().as_bytes())?;
-        writer.add_bytes(&module.join("ffi.py"), cffi_declarations.as_bytes())?;
-        writer.add_file_with_permissions(&module.join("native.so"), artifact, 0o755)?;
+        writer.add_bytes(
+            module.join("__init__.py"),
+            None,
+            cffi_init_file(&cffi_module_file_name).as_bytes(),
+        )?;
+        writer.add_bytes(module.join("ffi.py"), None, cffi_declarations.as_bytes())?;
+        writer.add_file_with_permissions(module.join(&cffi_module_file_name), artifact, 0o755)?;
     }
 
     Ok(())
@@ -870,33 +1017,96 @@ struct UniFfiBindingsConfig {
 
 #[derive(Debug, Clone)]
 struct UniFfiBindings {
-    name: String,
+    names: Vec<String>,
     cdylib: String,
     path: PathBuf,
+}
+
+fn uniffi_bindgen_command(crate_dir: &Path) -> Result<Command> {
+    let manifest_path = crate_dir.join("Cargo.toml");
+    let cargo_metadata = cargo_metadata::MetadataCommand::new()
+        .manifest_path(&manifest_path)
+        // We don't need to resolve the dependency graph
+        .no_deps()
+        .verbose(true)
+        .exec()?;
+    let root_pkg = match cargo_metadata.root_package() {
+        Some(pkg) => Some(pkg),
+        None => cargo_metadata
+            .packages
+            .iter()
+            .find(|p| p.manifest_path == manifest_path),
+    };
+
+    let has_uniffi_bindgen_target = root_pkg
+        .map(|pkg| {
+            pkg.targets
+                .iter()
+                .any(|target| target.name == "uniffi-bindgen" && target.is_bin())
+        })
+        .unwrap_or(false);
+    let has_uniffi_bindgen_workspace_package = cargo_metadata.packages.iter().any(|pkg| {
+        pkg.targets
+            .iter()
+            .any(|target| target.name == "uniffi-bindgen" && target.is_bin())
+    });
+
+    let command = if has_uniffi_bindgen_target {
+        let mut command = Command::new("cargo");
+        command
+            .args(["run", "--bin", "uniffi-bindgen", "--manifest-path"])
+            .arg(manifest_path)
+            .current_dir(crate_dir)
+            .env_remove("CARGO_BUILD_TARGET");
+        command
+    } else if has_uniffi_bindgen_workspace_package {
+        let mut command = Command::new("cargo");
+        command
+            .args(["run", "--bin", "uniffi-bindgen"])
+            .current_dir(cargo_metadata.workspace_root)
+            .env_remove("CARGO_BUILD_TARGET");
+        command
+    } else {
+        let mut command = Command::new("uniffi-bindgen");
+        command.current_dir(crate_dir);
+        command
+    };
+    Ok(command)
 }
 
 fn generate_uniffi_bindings(
     crate_dir: &Path,
     target_dir: &Path,
+    module_name: &str,
     target_os: Os,
+    artifact: &Path,
 ) -> Result<UniFfiBindings> {
-    let binding_dir = target_dir.join("maturin").join("uniffi");
+    // `binding_dir` must use absolute path because we chdir to `crate_dir`
+    // when running uniffi-bindgen
+    let binding_dir = target_dir
+        .normalize()?
+        .join("maturin")
+        .join("uniffi")
+        .join(module_name)
+        .into_path_buf();
     fs::create_dir_all(&binding_dir)?;
 
     let pattern = crate_dir.join("src").join("*.udl");
     let udls = glob::glob(pattern.to_str().unwrap())?
         .map(|p| p.unwrap())
         .collect::<Vec<_>>();
-    if udls.is_empty() {
-        bail!("No UDL files found in {}", crate_dir.join("src").display());
+    let is_library = if udls.is_empty() {
+        true
     } else if udls.len() > 1 {
         bail!(
             "Multiple UDL files found in {}",
             crate_dir.join("src").display()
         );
-    }
+    } else {
+        false
+    };
 
-    let mut cmd = Command::new("uniffi-bindgen");
+    let mut cmd = uniffi_bindgen_command(crate_dir)?;
     cmd.args([
         "generate",
         "--no-format",
@@ -906,7 +1116,6 @@ fn generate_uniffi_bindings(
     ]);
     cmd.arg(&binding_dir);
 
-    let udl = &udls[0];
     let config_file = crate_dir.join("uniffi.toml");
     let mut cdylib_name = None;
     if config_file.is_file() {
@@ -915,10 +1124,25 @@ fn generate_uniffi_bindings(
             .bindings
             .get("python")
             .and_then(|py| py.cdylib_name.clone());
-        cmd.arg("--config");
-        cmd.arg(config_file);
+        if !is_library {
+            cmd.arg("--config");
+            cmd.arg(config_file);
+        }
     }
-    cmd.arg(udl);
+
+    let py_binding_name = if is_library {
+        cmd.arg("--library");
+        cmd.arg(artifact);
+        let file_stem = artifact.file_stem().unwrap().to_str().unwrap();
+        file_stem
+            .strip_prefix("lib")
+            .unwrap_or(file_stem)
+            .to_string()
+    } else {
+        let udl = &udls[0];
+        cmd.arg(udl);
+        udl.file_stem().unwrap().to_str().unwrap().to_string()
+    };
     debug!("Running {:?}", cmd);
     let mut child = cmd.spawn().context(
         "Failed to run uniffi-bindgen, did you install it? Try `pip install uniffi-bindgen`",
@@ -928,14 +1152,10 @@ fn generate_uniffi_bindings(
         bail!("Command {:?} failed", cmd);
     }
 
-    let py_binding_name = udl.file_stem().unwrap();
-    let py_binding = binding_dir.join(py_binding_name).with_extension("py");
-    let name = py_binding_name.to_str().unwrap().to_string();
-
     // uniffi bindings hardcoded the extension filenames
     let cdylib_name = match cdylib_name {
         Some(name) => name,
-        None => format!("uniffi_{name}"),
+        None => format!("uniffi_{py_binding_name}"),
     };
     let cdylib = match target_os {
         Os::Macos => format!("lib{cdylib_name}.dylib"),
@@ -943,10 +1163,22 @@ fn generate_uniffi_bindings(
         _ => format!("lib{cdylib_name}.so"),
     };
 
+    let py_bindings = fs::read_dir(&binding_dir)?
+        .flatten()
+        .filter(|file| file.path().extension().and_then(std::ffi::OsStr::to_str) == Some("py"))
+        .map(|file| {
+            file.path()
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect_vec();
+
     Ok(UniFfiBindings {
-        name,
+        names: py_bindings,
         cdylib,
-        path: py_binding,
+        path: binding_dir,
     })
 }
 
@@ -964,11 +1196,16 @@ pub fn write_uniffi_module(
     pyproject_toml: Option<&PyProjectToml>,
 ) -> Result<()> {
     let UniFfiBindings {
-        name: binding_name,
+        names: binding_names,
         cdylib,
-        path: uniffi_binding,
-    } = generate_uniffi_bindings(crate_dir, target_dir, target_os)?;
-    let py_init = format!("from .{binding_name} import *  # NOQA\n");
+        path: binding_dir,
+    } = generate_uniffi_bindings(crate_dir, target_dir, module_name, target_os, artifact)?;
+
+    let py_init = binding_names
+        .iter()
+        .map(|name| format!("from .{name} import *  # NOQA\n"))
+        .collect::<Vec<String>>()
+        .join("");
 
     if !editable {
         write_python_part(writer, project_layout, pyproject_toml)
@@ -988,12 +1225,14 @@ pub fn write_uniffi_module(
             ))?;
 
             File::create(base_path.join("__init__.py"))?.write_all(py_init.as_bytes())?;
-            let target = base_path.join(&binding_name).with_extension("py");
-            fs::copy(&uniffi_binding, &target).context(format!(
-                "Failed to copy {} to {}",
-                uniffi_binding.display(),
-                target.display()
-            ))?;
+
+            for binding_name in binding_names.iter() {
+                let target: PathBuf = base_path.join(binding_name).with_extension("py");
+                fs::copy(binding_dir.join(binding_name).with_extension("py"), &target)
+                    .with_context(|| {
+                        format!("Failed to copy {:?} to {:?}", binding_dir.display(), target)
+                    })?;
+            }
         }
 
         let relative = project_layout
@@ -1012,18 +1251,20 @@ pub fn write_uniffi_module(
             .join(format!("{module_name}.pyi"));
         if type_stub.exists() {
             eprintln!("📖 Found type stub file at {module_name}.pyi");
-            writer.add_file(&module.join("__init__.pyi"), type_stub)?;
-            writer.add_bytes(&module.join("py.typed"), b"")?;
+            writer.add_file(module.join("__init__.pyi"), type_stub)?;
+            writer.add_bytes(module.join("py.typed"), None, b"")?;
         }
     };
 
     if !editable || project_layout.python_module.is_none() {
-        writer.add_bytes(&module.join("__init__.py"), py_init.as_bytes())?;
-        writer.add_file(
-            module.join(binding_name).with_extension("py"),
-            uniffi_binding,
-        )?;
-        writer.add_file_with_permissions(&module.join(cdylib), artifact, 0o755)?;
+        writer.add_bytes(module.join("__init__.py"), None, py_init.as_bytes())?;
+        for binding in binding_names.iter() {
+            writer.add_file(
+                module.join(binding).with_extension("py"),
+                binding_dir.join(binding).with_extension("py"),
+            )?;
+        }
+        writer.add_file_with_permissions(module.join(cdylib), artifact, 0o755)?;
     }
 
     Ok(())
@@ -1033,7 +1274,7 @@ pub fn write_uniffi_module(
 pub fn write_bin(
     writer: &mut impl ModuleWriter,
     artifact: &Path,
-    metadata: &Metadata21,
+    metadata: &Metadata24,
     bin_name: &str,
 ) -> Result<()> {
     let data_dir = PathBuf::from(format!(
@@ -1046,7 +1287,7 @@ pub fn write_bin(
     writer.add_directory(&data_dir)?;
 
     // We can't use add_file since we need to mark the file as executable
-    writer.add_file_with_permissions(&data_dir.join(bin_name), artifact, 0o755)?;
+    writer.add_file_with_permissions(data_dir.join(bin_name), artifact, 0o755)?;
     Ok(())
 }
 
@@ -1055,7 +1296,7 @@ pub fn write_bin(
 /// Note that the wasm binary needs to be written separately by [write_bin]
 pub fn write_wasm_launcher(
     writer: &mut impl ModuleWriter,
-    metadata: &Metadata21,
+    metadata: &Metadata24,
     bin_name: &str,
 ) -> Result<()> {
     let entrypoint_script = format!(
@@ -1100,7 +1341,7 @@ if __name__ == '__main__':
     let launcher_path = Path::new(&metadata.get_distribution_escaped())
         .join(bin_name.replace('-', "_"))
         .with_extension("py");
-    writer.add_bytes_with_permissions(&launcher_path, entrypoint_script.as_bytes(), 0o755)?;
+    writer.add_bytes_with_permissions(&launcher_path, None, entrypoint_script.as_bytes(), 0o755)?;
     Ok(())
 }
 
@@ -1124,8 +1365,17 @@ pub fn write_python_part(
     }
 
     for package in python_packages {
-        for absolute in WalkBuilder::new(package).hidden(false).build() {
+        for absolute in WalkBuilder::new(&project_layout.project_root)
+            .hidden(false)
+            .parents(false)
+            .git_global(false)
+            .git_exclude(false)
+            .build()
+        {
             let absolute = absolute?.into_path();
+            if !absolute.starts_with(package.as_path()) {
+                continue;
+            }
             let relative = absolute.strip_prefix(python_dir).unwrap();
             if absolute.is_dir() {
                 writer.add_directory(relative)?;
@@ -1137,8 +1387,12 @@ pub fn write_python_part(
                         continue;
                     }
                 }
+                #[cfg(unix)]
+                let mode = absolute.metadata()?.permissions().mode();
+                #[cfg(not(unix))]
+                let mode = 0o644;
                 writer
-                    .add_file(relative, &absolute)
+                    .add_file_with_permissions(relative, &absolute, mode)
                     .context(format!("File to add file from {}", absolute.display()))?;
             }
         }
@@ -1179,41 +1433,47 @@ pub fn write_python_part(
 /// Creates the .dist-info directory and fills it with all metadata files except RECORD
 pub fn write_dist_info(
     writer: &mut impl ModuleWriter,
-    metadata21: &Metadata21,
+    metadata24: &Metadata24,
     tags: &[String],
 ) -> Result<()> {
-    let dist_info_dir = metadata21.get_dist_info_dir();
+    let dist_info_dir = metadata24.get_dist_info_dir();
 
     writer.add_directory(&dist_info_dir)?;
 
     writer.add_bytes(
-        &dist_info_dir.join("METADATA"),
-        metadata21.to_file_contents()?.as_bytes(),
+        dist_info_dir.join("METADATA"),
+        None,
+        metadata24.to_file_contents()?.as_bytes(),
     )?;
 
-    writer.add_bytes(&dist_info_dir.join("WHEEL"), wheel_file(tags)?.as_bytes())?;
+    writer.add_bytes(
+        dist_info_dir.join("WHEEL"),
+        None,
+        wheel_file(tags)?.as_bytes(),
+    )?;
 
     let mut entry_points = String::new();
-    if !metadata21.scripts.is_empty() {
-        entry_points.push_str(&entry_points_txt("console_scripts", &metadata21.scripts));
+    if !metadata24.scripts.is_empty() {
+        entry_points.push_str(&entry_points_txt("console_scripts", &metadata24.scripts));
     }
-    if !metadata21.gui_scripts.is_empty() {
-        entry_points.push_str(&entry_points_txt("gui_scripts", &metadata21.gui_scripts));
+    if !metadata24.gui_scripts.is_empty() {
+        entry_points.push_str(&entry_points_txt("gui_scripts", &metadata24.gui_scripts));
     }
-    for (entry_type, scripts) in &metadata21.entry_points {
+    for (entry_type, scripts) in &metadata24.entry_points {
         entry_points.push_str(&entry_points_txt(entry_type, scripts));
     }
     if !entry_points.is_empty() {
         writer.add_bytes(
-            &dist_info_dir.join("entry_points.txt"),
+            dist_info_dir.join("entry_points.txt"),
+            None,
             entry_points.as_bytes(),
         )?;
     }
 
-    if !metadata21.license_files.is_empty() {
-        let license_files_dir = dist_info_dir.join("license_files");
+    if !metadata24.license_files.is_empty() {
+        let license_files_dir = dist_info_dir.join("licenses");
         writer.add_directory(&license_files_dir)?;
-        for path in &metadata21.license_files {
+        for path in &metadata24.license_files {
             let filename = path.file_name().with_context(|| {
                 format!("missing file name for license file {}", path.display())
             })?;
@@ -1229,7 +1489,11 @@ pub fn write_dist_info(
 /// to save or generate the data in other places
 ///
 /// See https://peps.python.org/pep-0427/#file-contents
-pub fn add_data(writer: &mut impl ModuleWriter, data: Option<&Path>) -> Result<()> {
+pub fn add_data(
+    writer: &mut impl ModuleWriter,
+    metadata24: &Metadata24,
+    data: Option<&Path>,
+) -> Result<()> {
     let possible_data_dir_names = ["data", "scripts", "headers", "purelib", "platlib"];
     if let Some(data) = data {
         for subdir in fs::read_dir(data).context("Failed to read data dir")? {
@@ -1257,7 +1521,9 @@ pub fn add_data(writer: &mut impl ModuleWriter, data: Option<&Path>) -> Result<(
                     let mode = file.metadata()?.permissions().mode();
                     #[cfg(not(unix))]
                     let mode = 0o644;
-                    let relative = file.path().strip_prefix(data.parent().unwrap()).unwrap();
+                    let relative = metadata24
+                        .get_data_dir()
+                        .join(file.path().strip_prefix(data).unwrap());
 
                     if file.path_is_symlink() {
                         // Copy the actual file contents, not the link, so that you can create a
@@ -1294,15 +1560,15 @@ mod tests {
     #[test]
     // The mechanism is the same for wheel_writer
     fn sdist_writer_excludes() -> Result<(), Box<dyn std::error::Error>> {
-        let metadata = Metadata21::new("dummy".to_string(), Version::from_release(vec![1, 0]));
+        let metadata = Metadata24::new("dummy".to_string(), Version::new([1, 0]));
         let perm = 0o777;
 
         // No excludes
         let tmp_dir = TempDir::new()?;
-        let mut writer = SDistWriter::new(&tmp_dir, &metadata, None)?;
-        assert!(writer.files.is_empty());
-        writer.add_bytes_with_permissions("test", &[], perm)?;
-        assert_eq!(writer.files.len(), 1);
+        let mut writer = SDistWriter::new(&tmp_dir, &metadata, Override::empty())?;
+        assert!(writer.file_tracker.0.is_empty());
+        writer.add_bytes_with_permissions("test", Some(Path::new("test")), &[], perm)?;
+        assert_eq!(writer.file_tracker.0.len(), 1);
         writer.finish()?;
         tmp_dir.close()?;
 
@@ -1311,14 +1577,14 @@ mod tests {
         let mut excludes = OverrideBuilder::new(&tmp_dir);
         excludes.add("test*")?;
         excludes.add("!test2")?;
-        let mut writer = SDistWriter::new(&tmp_dir, &metadata, Some(excludes.build()?))?;
-        writer.add_bytes_with_permissions("test1", &[], perm)?;
-        writer.add_bytes_with_permissions("test3", &[], perm)?;
-        assert!(writer.files.is_empty());
-        writer.add_bytes_with_permissions("test2", &[], perm)?;
-        assert!(!writer.files.is_empty());
-        writer.add_bytes_with_permissions("yes", &[], perm)?;
-        assert_eq!(writer.files.len(), 2);
+        let mut writer = SDistWriter::new(&tmp_dir, &metadata, excludes.build()?)?;
+        writer.add_bytes_with_permissions("test1", Some(Path::new("test1")), &[], perm)?;
+        writer.add_bytes_with_permissions("test3", Some(Path::new("test3")), &[], perm)?;
+        assert!(writer.file_tracker.0.is_empty());
+        writer.add_bytes_with_permissions("test2", Some(Path::new("test2")), &[], perm)?;
+        assert!(!writer.file_tracker.0.is_empty());
+        writer.add_bytes_with_permissions("yes", Some(Path::new("yes")), &[], perm)?;
+        assert_eq!(writer.file_tracker.0.len(), 2);
         writer.finish()?;
         tmp_dir.close()?;
 

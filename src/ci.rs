@@ -24,8 +24,11 @@ pub enum Provider {
 pub enum Platform {
     /// All
     All,
-    /// Linux
-    Linux,
+    /// Manylinux
+    #[clap(alias = "linux")]
+    ManyLinux,
+    /// Musllinux
+    Musllinux,
     /// Windows
     Windows,
     /// macOS
@@ -36,12 +39,18 @@ pub enum Platform {
 
 impl Platform {
     fn defaults() -> Vec<Self> {
-        vec![Platform::Linux, Platform::Windows, Platform::Macos]
+        vec![
+            Platform::ManyLinux,
+            Platform::Musllinux,
+            Platform::Windows,
+            Platform::Macos,
+        ]
     }
 
     fn all() -> Vec<Self> {
         vec![
-            Platform::Linux,
+            Platform::ManyLinux,
+            Platform::Musllinux,
             Platform::Windows,
             Platform::Macos,
             Platform::Emscripten,
@@ -53,12 +62,18 @@ impl fmt::Display for Platform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Platform::All => write!(f, "all"),
-            Platform::Linux => write!(f, "linux"),
+            Platform::ManyLinux => write!(f, "linux"),
+            Platform::Musllinux => write!(f, "musllinux"),
             Platform::Windows => write!(f, "windows"),
             Platform::Macos => write!(f, "macos"),
             Platform::Emscripten => write!(f, "emscripten"),
         }
     }
+}
+
+struct MatrixPlatform {
+    runner: &'static str,
+    target: &'static str,
 }
 
 /// Generate CI configuration
@@ -79,7 +94,12 @@ pub struct GenerateCI {
         long,
         action = ArgAction::Append,
         num_args = 1..,
-        default_values_t = vec![Platform::Linux, Platform::Windows, Platform::Macos],
+        default_values_t = vec![
+            Platform::ManyLinux,
+            Platform::Musllinux,
+            Platform::Windows,
+            Platform::Macos,
+        ],
     )]
     pub platforms: Vec<Platform>,
     /// Enable pytest
@@ -88,6 +108,9 @@ pub struct GenerateCI {
     /// Use zig to do cross compilation
     #[arg(long)]
     pub zig: bool,
+    /// Skip artifact attestation
+    #[arg(long)]
+    pub skip_attestation: bool,
 }
 
 impl Default for GenerateCI {
@@ -96,9 +119,15 @@ impl Default for GenerateCI {
             ci: Provider::GitHub,
             manifest_path: None,
             output: PathBuf::from("-"),
-            platforms: vec![Platform::Linux, Platform::Windows, Platform::Macos],
+            platforms: vec![
+                Platform::ManyLinux,
+                Platform::Musllinux,
+                Platform::Windows,
+                Platform::Macos,
+            ],
             pytest: false,
             zig: false,
+            skip_attestation: false,
         }
     }
 }
@@ -140,14 +169,13 @@ impl GenerateCI {
         bridge_model: &BridgeModel,
         sdist: bool,
     ) -> Result<String> {
-        let is_abi3 = matches!(bridge_model, BridgeModel::BindingsAbi3(..));
+        let is_abi3 = bridge_model.is_abi3();
         let is_bin = bridge_model.is_bin();
         let setup_python = self.pytest
             || matches!(
                 bridge_model,
                 BridgeModel::Bin(Some(_))
-                    | BridgeModel::Bindings(..)
-                    | BridgeModel::BindingsAbi3(..)
+                    | BridgeModel::PyO3 { .. }
                     | BridgeModel::Cffi
                     | BridgeModel::UniFfi
             );
@@ -211,34 +239,69 @@ jobs:\n",
                 continue;
             }
             let plat_name = platform.to_string();
-            let os_name = match platform {
-                Platform::Linux | Platform::Emscripten => "ubuntu",
-                _ => &plat_name,
-            };
-            needs.push(platform.to_string());
+            needs.push(plat_name.clone());
             conf.push_str(&format!(
                 "  {plat_name}:
-    runs-on: {os_name}-latest\n"
+    runs-on: ${{{{ matrix.platform.runner }}}}\n"
             ));
             // target matrix
-            let targets = match platform {
-                Platform::Linux => vec!["x86_64", "x86", "aarch64", "armv7", "s390x", "ppc64le"],
-                Platform::Windows => vec!["x64", "x86"],
-                Platform::Macos => vec!["x86_64", "aarch64"],
+            let targets: Vec<_> = match platform {
+                Platform::ManyLinux => ["x86_64", "x86", "aarch64", "armv7", "s390x", "ppc64le"]
+                    .into_iter()
+                    .map(|target| MatrixPlatform {
+                        runner: "ubuntu-22.04",
+                        target,
+                    })
+                    .collect(),
+                Platform::Musllinux => ["x86_64", "x86", "aarch64", "armv7"]
+                    .into_iter()
+                    .map(|target| MatrixPlatform {
+                        runner: "ubuntu-22.04",
+                        target,
+                    })
+                    .collect(),
+                Platform::Windows => ["x64", "x86"]
+                    .into_iter()
+                    .map(|target| MatrixPlatform {
+                        runner: "windows-latest",
+                        target,
+                    })
+                    .collect(),
+                Platform::Macos => {
+                    vec![
+                        MatrixPlatform {
+                            runner: "macos-13",
+                            target: "x86_64",
+                        },
+                        MatrixPlatform {
+                            runner: "macos-14",
+                            target: "aarch64",
+                        },
+                    ]
+                }
+                Platform::Emscripten => vec![MatrixPlatform {
+                    runner: "ubuntu-22.04",
+                    target: "wasm32-unknown-emscripten",
+                }],
                 _ => Vec::new(),
             };
             if !targets.is_empty() {
-                conf.push_str(&format!(
+                conf.push_str(
                     "    strategy:
       matrix:
-        target: [{targets}]\n",
-                    targets = targets.join(", ")
+        platform:\n",
+                );
+            }
+            for target in targets {
+                conf.push_str(&format!(
+                    "          - runner: {}\n            target: {}\n",
+                    target.runner, target.target,
                 ));
             }
             // job steps
             conf.push_str(
                 "    steps:
-      - uses: actions/checkout@v3\n",
+      - uses: actions/checkout@v4\n",
             );
 
             // install pyodide-build for emscripten
@@ -261,7 +324,7 @@ jobs:\n",
           actions-cache-folder: emsdk-cache\n",
                 );
                 conf.push_str(
-                    "      - uses: actions/setup-python@v4
+                    "      - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}\n",
                 );
@@ -271,12 +334,12 @@ jobs:\n",
                 // setup python on demand
                 if setup_python {
                     conf.push_str(
-                        "      - uses: actions/setup-python@v4
+                        "      - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'\n",
+          python-version: 3.x\n",
                     );
                     if matches!(platform, Platform::Windows) {
-                        conf.push_str("          architecture: ${{ matrix.target }}\n");
+                        conf.push_str("          architecture: ${{ matrix.platform.target }}\n");
                     }
                 }
             }
@@ -295,7 +358,7 @@ jobs:\n",
                     maturin_args.push(manifest_path.display().to_string())
                 }
             }
-            if self.zig && matches!(platform, Platform::Linux) {
+            if self.zig && matches!(platform, Platform::ManyLinux) {
                 maturin_args.push("--zig".to_string());
             }
             let maturin_args = if maturin_args.is_empty() {
@@ -303,34 +366,47 @@ jobs:\n",
             } else {
                 format!(" {}", maturin_args.join(" "))
             };
-            let maturin_target = if matches!(platform, Platform::Emscripten) {
-                "wasm32-unknown-emscripten"
-            } else {
-                "${{ matrix.target }}"
-            };
             conf.push_str(&format!(
                 "      - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
-          target: {maturin_target}
+          target: ${{{{ matrix.platform.target }}}}
           args: --release --out dist{maturin_args}
-          sccache: 'true'
+          sccache: ${{{{ !startsWith(github.ref, 'refs/tags/') }}}}
 "
             ));
-            if matches!(platform, Platform::Linux) {
-                conf.push_str("          manylinux: auto\n");
-            } else if matches!(platform, Platform::Emscripten) {
-                conf.push_str("          rust-toolchain: nightly\n");
+            let maturin_action_args = match platform {
+                Platform::ManyLinux => "manylinux: auto",
+                Platform::Musllinux => "manylinux: musllinux_1_2",
+                Platform::Emscripten => "rust-toolchain: nightly",
+                _ => "",
+            };
+            if !maturin_action_args.is_empty() {
+                conf.push_str(&format!("          {maturin_action_args}\n"));
+            }
+            if is_abi3 {
+                // build free-threaded wheel for python3.13t
+                conf.push_str(&format!(
+                    "      - name: Build free-threaded wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{{{ matrix.platform.target }}}}
+          args: --release --out dist{maturin_args} -i python3.13t
+          sccache: ${{{{ !startsWith(github.ref, 'refs/tags/') }}}}
+"
+                ));
+                if !maturin_action_args.is_empty() {
+                    conf.push_str(&format!("          {maturin_action_args}\n"));
+                }
             }
             // upload wheels
-            let artifact_name = if matches!(platform, Platform::Emscripten) {
-                "wasm-wheels"
-            } else {
-                "wheels"
+            let artifact_name = match platform {
+                Platform::Emscripten => "wasm-wheels".to_string(),
+                _ => format!("wheels-{platform}-${{{{ matrix.platform.target }}}}"),
             };
             conf.push_str(&format!(
                 "      - name: Upload wheels
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: {artifact_name}
           path: dist
@@ -345,26 +421,30 @@ jobs:\n",
                 }
             }
             if self.pytest {
-                if matches!(platform, Platform::Linux) {
-                    // Test on host for x86_64
-                    conf.push_str(&format!(
-                        "      - name: pytest
-        if: ${{{{ startsWith(matrix.target, 'x86_64') }}}}
+                match platform {
+                    Platform::All => {}
+                    Platform::ManyLinux => {
+                        // Test on host for x86_64 GNU targets
+                        conf.push_str(&format!(
+                            "      - name: pytest
+        if: ${{{{ startsWith(matrix.platform.target, 'x86_64') }}}}
         shell: bash
         run: |
           set -e
+          python3 -m venv .venv
+          source .venv/bin/activate
           pip install {project_name} --find-links dist --force-reinstall
           pip install pytest
           {chdir}pytest
 "
-                    ));
-                    // Test on QEMU for other architectures
-                    conf.push_str(&format!(
-                        "      - name: pytest
-        if: ${{{{ !startsWith(matrix.target, 'x86') && matrix.target != 'ppc64' }}}}
-        uses: uraimo/run-on-arch-action@v2.5.0
+                        ));
+                        // Test on QEMU for other GNU architectures
+                        conf.push_str(&format!(
+                                                "      - name: pytest
+        if: ${{{{ !startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'ppc64' }}}}
+        uses: uraimo/run-on-arch-action@v2
         with:
-          arch: ${{{{ matrix.target }}}}
+          arch: ${{{{ matrix.platform.target }}}}
           distro: ubuntu22.04
           githubToken: ${{{{ github.token }}}}
           install: |
@@ -376,16 +456,83 @@ jobs:\n",
             pip3 install {project_name} --find-links dist --force-reinstall
             {chdir}pytest
 "
-                    ));
-                } else if matches!(platform, Platform::Emscripten) {
-                    conf.push_str(
-                        "      - uses: actions/setup-node@v3
+                                            ));
+                    }
+                    Platform::Musllinux => {
+                        conf.push_str(&format!(
+                            "      - name: pytest
+        if: ${{{{ startsWith(matrix.platform.target, 'x86_64') }}}}
+        uses: addnab/docker-run-action@v3
+        with:
+          image: alpine:latest
+          options: -v ${{{{ github.workspace }}}}:/io -w /io
+          run: |
+            set -e
+            apk add py3-pip py3-virtualenv
+            python3 -m virtualenv .venv
+            source .venv/bin/activate
+            pip install {project_name} --no-index --find-links dist --force-reinstall
+            pip install pytest
+            {chdir}pytest
+"
+                        ));
+                        conf.push_str(&format!(
+                            "      - name: pytest
+        if: ${{{{ !startsWith(matrix.platform.target, 'x86') }}}}
+        uses: uraimo/run-on-arch-action@v2
+        with:
+          arch: ${{{{ matrix.platform.target }}}}
+          distro: alpine_latest
+          githubToken: ${{{{ github.token }}}}
+          install: |
+            apk add py3-virtualenv
+          run: |
+            set -e
+            python3 -m virtualenv .venv
+            source .venv/bin/activate
+            pip install pytest
+            pip install {project_name} --find-links dist --force-reinstall
+            {chdir}pytest
+"
+                        ));
+                    }
+                    Platform::Windows => {
+                        conf.push_str(&format!(
+                            "      - name: pytest
+        if: ${{{{ !startsWith(matrix.platform.target, 'aarch64') }}}}
+        shell: bash
+        run: |
+          set -e
+          python3 -m venv .venv
+          source .venv/Scripts/activate
+          pip install {project_name} --find-links dist --force-reinstall
+          pip install pytest
+          {chdir}pytest
+"
+                        ));
+                    }
+                    Platform::Macos => {
+                        conf.push_str(&format!(
+                            "      - name: pytest
+        run: |
+          set -e
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install {project_name} --find-links dist --force-reinstall
+          pip install pytest
+          {chdir}pytest
+"
+                        ));
+                    }
+                    Platform::Emscripten => {
+                        conf.push_str(
+                            "      - uses: actions/setup-node@v3
         with:
           node-version: '18'
 ",
-                    );
-                    conf.push_str(&format!(
-                        "      - name: pytest
+                        );
+                        conf.push_str(&format!(
+                            "      - name: pytest
         run: |
           set -e
           pyodide venv .venv
@@ -394,19 +541,8 @@ jobs:\n",
           pip install pytest
           {chdir}python -m pytest
 "
-                    ));
-                } else {
-                    conf.push_str(&format!(
-                        "      - name: pytest
-        if: ${{{{ !startsWith(matrix.target, 'aarch64') }}}}
-        shell: bash
-        run: |
-          set -e
-          pip install {project_name} --find-links dist --force-reinstall
-          pip install pytest
-          {chdir}pytest
-"
-                    ));
+                        ));
+                    }
                 }
             }
 
@@ -432,7 +568,7 @@ jobs:\n",
                 r#"  sdist:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
@@ -442,9 +578,9 @@ jobs:\n",
             ));
             conf.push_str(
                 "      - name: Upload sdist
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
-          name: wheels
+          name: wheels-sdist
           path: dist
 ",
             );
@@ -455,44 +591,59 @@ jobs:\n",
             r#"  release:
     name: Release
     runs-on: ubuntu-latest
-    if: "startsWith(github.ref, 'refs/tags/')"
+    if: ${{{{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}}}
     needs: [{needs}]
 "#,
             needs = needs.join(", ")
         ));
-        if platforms.contains(&Platform::Emscripten) {
-            conf.push_str(
-                r#"    permissions:
+
+        conf.push_str(
+            r#"    permissions:
+      # Use to sign the release artifacts
+      id-token: write
       # Used to upload release artifacts
       contents: write
+"#,
+        );
+        if !self.skip_attestation {
+            conf.push_str(
+                r#"      # Used to generate artifact attestation
+      attestations: write
 "#,
             );
         }
         conf.push_str(
             r#"    steps:
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
+"#,
+        );
+        if !self.skip_attestation {
+            conf.push_str(
+                r#"      - name: Generate artifact attestation
+        uses: actions/attest-build-provenance@v2
         with:
-          name: wheels
-      - name: Publish to PyPI
+          subject-path: 'wheels-*/*'
+"#,
+            );
+        }
+        conf.push_str(
+            r#"      - name: Publish to PyPI
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
         uses: PyO3/maturin-action@v1
         env:
           MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         with:
           command: upload
-          args: --non-interactive --skip-existing *
+          args: --non-interactive --skip-existing wheels-*/*
 "#,
         );
         if platforms.contains(&Platform::Emscripten) {
             conf.push_str(
-                "      - uses: actions/download-artifact@v3
-        with:
-          name: wasm-wheels
-          path: wasm
-      - name: Upload to GitHub Release
+                "      - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v1
         with:
           files: |
-            wasm/*.whl
+            wasm-wheels/*.whl
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}
 ",
             );
@@ -513,16 +664,21 @@ jobs:\n",
 #[cfg(test)]
 mod tests {
     use super::GenerateCI;
-    use crate::BridgeModel;
-    use indoc::indoc;
-    use pretty_assertions::assert_eq;
+    use crate::{bridge::PyO3Crate, BridgeModel, PyO3};
+    use expect_test::expect;
+    use semver::Version;
 
     #[test]
     fn test_generate_github() {
         let conf = GenerateCI::default()
             .generate_github(
                 "example",
-                &BridgeModel::Bindings("pyo3".to_string(), 7),
+                &BridgeModel::PyO3(PyO3 {
+                    crate_name: PyO3Crate::PyO3,
+                    version: Version::new(0, 23, 0),
+                    abi3: None,
+                    metadata: None,
+                }),
                 true,
             )
             .unwrap()
@@ -530,7 +686,7 @@ mod tests {
             .skip(5)
             .collect::<Vec<_>>()
             .join("\n");
-        let expected = indoc! {r#"
+        let expected = expect![[r#"
             name: CI
 
             on:
@@ -548,118 +704,187 @@ mod tests {
 
             jobs:
               linux:
-                runs-on: ubuntu-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x86_64, x86, aarch64, armv7, s390x, ppc64le]
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                      - runner: ubuntu-22.04
+                        target: s390x
+                      - runner: ubuntu-22.04
+                        target: ppc64le
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
+                      python-version: 3.x
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist --find-interpreter
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                       manylinux: auto
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-linux-${{ matrix.platform.target }}
+                      path: dist
+
+              musllinux:
+                runs-on: ${{ matrix.platform.runner }}
+                strategy:
+                  matrix:
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                steps:
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
+                    with:
+                      python-version: 3.x
+                  - name: Build wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist --find-interpreter
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: musllinux_1_2
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-musllinux-${{ matrix.platform.target }}
                       path: dist
 
               windows:
-                runs-on: windows-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x64, x86]
+                    platform:
+                      - runner: windows-latest
+                        target: x64
+                      - runner: windows-latest
+                        target: x86
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
-                      architecture: ${{ matrix.target }}
+                      python-version: 3.x
+                      architecture: ${{ matrix.platform.target }}
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist --find-interpreter
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-windows-${{ matrix.platform.target }}
                       path: dist
 
               macos:
-                runs-on: macos-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x86_64, aarch64]
+                    platform:
+                      - runner: macos-13
+                        target: x86_64
+                      - runner: macos-14
+                        target: aarch64
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
+                      python-version: 3.x
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist --find-interpreter
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-macos-${{ matrix.platform.target }}
                       path: dist
 
               sdist:
                 runs-on: ubuntu-latest
                 steps:
-                  - uses: actions/checkout@v3
+                  - uses: actions/checkout@v4
                   - name: Build sdist
                     uses: PyO3/maturin-action@v1
                     with:
                       command: sdist
                       args: --out dist
                   - name: Upload sdist
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-sdist
                       path: dist
 
               release:
                 name: Release
                 runs-on: ubuntu-latest
-                if: "startsWith(github.ref, 'refs/tags/')"
-                needs: [linux, windows, macos, sdist]
+                if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+                needs: [linux, musllinux, windows, macos, sdist]
+                permissions:
+                  # Use to sign the release artifacts
+                  id-token: write
+                  # Used to upload release artifacts
+                  contents: write
+                  # Used to generate artifact attestation
+                  attestations: write
                 steps:
-                  - uses: actions/download-artifact@v3
+                  - uses: actions/download-artifact@v4
+                  - name: Generate artifact attestation
+                    uses: actions/attest-build-provenance@v2
                     with:
-                      name: wheels
+                      subject-path: 'wheels-*/*'
                   - name: Publish to PyPI
+                    if: ${{ startsWith(github.ref, 'refs/tags/') }}
                     uses: PyO3/maturin-action@v1
                     env:
                       MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
                     with:
                       command: upload
-                      args: --non-interactive --skip-existing *
-        "#};
-        assert_eq!(conf, expected.trim());
+                      args: --non-interactive --skip-existing wheels-*/*"#]];
+        expected.assert_eq(&conf);
     }
 
     #[test]
     fn test_generate_github_abi3() {
         let conf = GenerateCI::default()
-            .generate_github("example", &BridgeModel::BindingsAbi3(3, 7), false)
+            .generate_github(
+                "example",
+                &BridgeModel::PyO3(PyO3 {
+                    crate_name: PyO3Crate::PyO3,
+                    version: Version::new(0, 23, 0),
+                    abi3: Some((3, 7)),
+                    metadata: None,
+                }),
+                false,
+            )
             .unwrap()
             .lines()
             .skip(5)
             .collect::<Vec<_>>()
             .join("\n");
-        let expected = indoc! {r#"
+        let expected = expect![[r#"
             name: CI
 
             on:
@@ -677,91 +902,383 @@ mod tests {
 
             jobs:
               linux:
-                runs-on: ubuntu-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x86_64, x86, aarch64, armv7, s390x, ppc64le]
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                      - runner: ubuntu-22.04
+                        target: s390x
+                      - runner: ubuntu-22.04
+                        target: ppc64le
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
+                      python-version: 3.x
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: auto
+                  - name: Build free-threaded wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist -i python3.13t
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                       manylinux: auto
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-linux-${{ matrix.platform.target }}
+                      path: dist
+
+              musllinux:
+                runs-on: ${{ matrix.platform.runner }}
+                strategy:
+                  matrix:
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                steps:
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
+                    with:
+                      python-version: 3.x
+                  - name: Build wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: musllinux_1_2
+                  - name: Build free-threaded wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist -i python3.13t
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: musllinux_1_2
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-musllinux-${{ matrix.platform.target }}
                       path: dist
 
               windows:
-                runs-on: windows-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x64, x86]
+                    platform:
+                      - runner: windows-latest
+                        target: x64
+                      - runner: windows-latest
+                        target: x86
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
-                      architecture: ${{ matrix.target }}
+                      python-version: 3.x
+                      architecture: ${{ matrix.platform.target }}
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist
-                      sccache: 'true'
-                  - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Build free-threaded wheels
+                    uses: PyO3/maturin-action@v1
                     with:
-                      name: wheels
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist -i python3.13t
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-windows-${{ matrix.platform.target }}
                       path: dist
 
               macos:
-                runs-on: macos-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x86_64, aarch64]
+                    platform:
+                      - runner: macos-13
+                        target: x86_64
+                      - runner: macos-14
+                        target: aarch64
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
+                      python-version: 3.x
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist
-                      sccache: 'true'
-                  - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Build free-threaded wheels
+                    uses: PyO3/maturin-action@v1
                     with:
-                      name: wheels
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist -i python3.13t
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-macos-${{ matrix.platform.target }}
                       path: dist
 
               release:
                 name: Release
                 runs-on: ubuntu-latest
-                if: "startsWith(github.ref, 'refs/tags/')"
-                needs: [linux, windows, macos]
+                if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+                needs: [linux, musllinux, windows, macos]
+                permissions:
+                  # Use to sign the release artifacts
+                  id-token: write
+                  # Used to upload release artifacts
+                  contents: write
+                  # Used to generate artifact attestation
+                  attestations: write
                 steps:
-                  - uses: actions/download-artifact@v3
+                  - uses: actions/download-artifact@v4
+                  - name: Generate artifact attestation
+                    uses: actions/attest-build-provenance@v2
                     with:
-                      name: wheels
+                      subject-path: 'wheels-*/*'
                   - name: Publish to PyPI
+                    if: ${{ startsWith(github.ref, 'refs/tags/') }}
                     uses: PyO3/maturin-action@v1
                     env:
                       MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
                     with:
                       command: upload
-                      args: --non-interactive --skip-existing *
-        "#};
-        assert_eq!(conf, expected.trim());
+                      args: --non-interactive --skip-existing wheels-*/*"#]];
+        expected.assert_eq(&conf);
+    }
+
+    #[test]
+    fn test_generate_github_no_attestations() {
+        let conf = GenerateCI {
+            skip_attestation: true,
+            ..Default::default()
+        }
+        .generate_github(
+            "example",
+            &BridgeModel::PyO3(PyO3 {
+                crate_name: PyO3Crate::PyO3,
+                version: Version::new(0, 23, 0),
+                abi3: Some((3, 7)),
+                metadata: None,
+            }),
+            false,
+        )
+        .unwrap()
+        .lines()
+        .skip(5)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let expected = expect![[r#"
+            name: CI
+
+            on:
+              push:
+                branches:
+                  - main
+                  - master
+                tags:
+                  - '*'
+              pull_request:
+              workflow_dispatch:
+
+            permissions:
+              contents: read
+
+            jobs:
+              linux:
+                runs-on: ${{ matrix.platform.runner }}
+                strategy:
+                  matrix:
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                      - runner: ubuntu-22.04
+                        target: s390x
+                      - runner: ubuntu-22.04
+                        target: ppc64le
+                steps:
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
+                    with:
+                      python-version: 3.x
+                  - name: Build wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: auto
+                  - name: Build free-threaded wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist -i python3.13t
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: auto
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-linux-${{ matrix.platform.target }}
+                      path: dist
+
+              musllinux:
+                runs-on: ${{ matrix.platform.runner }}
+                strategy:
+                  matrix:
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                steps:
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
+                    with:
+                      python-version: 3.x
+                  - name: Build wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: musllinux_1_2
+                  - name: Build free-threaded wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist -i python3.13t
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: musllinux_1_2
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-musllinux-${{ matrix.platform.target }}
+                      path: dist
+
+              windows:
+                runs-on: ${{ matrix.platform.runner }}
+                strategy:
+                  matrix:
+                    platform:
+                      - runner: windows-latest
+                        target: x64
+                      - runner: windows-latest
+                        target: x86
+                steps:
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
+                    with:
+                      python-version: 3.x
+                      architecture: ${{ matrix.platform.target }}
+                  - name: Build wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Build free-threaded wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist -i python3.13t
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-windows-${{ matrix.platform.target }}
+                      path: dist
+
+              macos:
+                runs-on: ${{ matrix.platform.runner }}
+                strategy:
+                  matrix:
+                    platform:
+                      - runner: macos-13
+                        target: x86_64
+                      - runner: macos-14
+                        target: aarch64
+                steps:
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
+                    with:
+                      python-version: 3.x
+                  - name: Build wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Build free-threaded wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist -i python3.13t
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-macos-${{ matrix.platform.target }}
+                      path: dist
+
+              release:
+                name: Release
+                runs-on: ubuntu-latest
+                if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+                needs: [linux, musllinux, windows, macos]
+                permissions:
+                  # Use to sign the release artifacts
+                  id-token: write
+                  # Used to upload release artifacts
+                  contents: write
+                steps:
+                  - uses: actions/download-artifact@v4
+                  - name: Publish to PyPI
+                    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+                    uses: PyO3/maturin-action@v1
+                    env:
+                      MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+                    with:
+                      command: upload
+                      args: --non-interactive --skip-existing wheels-*/*"#]];
+        expected.assert_eq(&conf);
     }
 
     #[test]
@@ -774,7 +1291,12 @@ mod tests {
         let conf = gen
             .generate_github(
                 "example",
-                &BridgeModel::Bindings("pyo3".to_string(), 7),
+                &BridgeModel::PyO3(PyO3 {
+                    crate_name: PyO3Crate::PyO3,
+                    version: Version::new(0, 23, 0),
+                    abi3: None,
+                    metadata: None,
+                }),
                 true,
             )
             .unwrap()
@@ -782,7 +1304,7 @@ mod tests {
             .skip(5)
             .collect::<Vec<_>>()
             .join("\n");
-        let expected = indoc! {r#"
+        let expected = expect![[r#"
             name: CI
 
             on:
@@ -800,40 +1322,54 @@ mod tests {
 
             jobs:
               linux:
-                runs-on: ubuntu-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x86_64, x86, aarch64, armv7, s390x, ppc64le]
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                      - runner: ubuntu-22.04
+                        target: s390x
+                      - runner: ubuntu-22.04
+                        target: ppc64le
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
+                      python-version: 3.x
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist --find-interpreter --zig
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                       manylinux: auto
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-linux-${{ matrix.platform.target }}
                       path: dist
                   - name: pytest
-                    if: ${{ startsWith(matrix.target, 'x86_64') }}
+                    if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
                     shell: bash
                     run: |
                       set -e
+                      python3 -m venv .venv
+                      source .venv/bin/activate
                       pip install example --find-links dist --force-reinstall
                       pip install pytest
                       pytest
                   - name: pytest
-                    if: ${{ !startsWith(matrix.target, 'x86') && matrix.target != 'ppc64' }}
-                    uses: uraimo/run-on-arch-action@v2.5.0
+                    if: ${{ !startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'ppc64' }}
+                    uses: uraimo/run-on-arch-action@v2
                     with:
-                      arch: ${{ matrix.target }}
+                      arch: ${{ matrix.platform.target }}
                       distro: ubuntu22.04
                       githubToken: ${{ github.token }}
                       install: |
@@ -845,63 +1381,134 @@ mod tests {
                         pip3 install example --find-links dist --force-reinstall
                         pytest
 
-              windows:
-                runs-on: windows-latest
+              musllinux:
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x64, x86]
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
-                      architecture: ${{ matrix.target }}
+                      python-version: 3.x
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist --find-interpreter
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: musllinux_1_2
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-musllinux-${{ matrix.platform.target }}
                       path: dist
                   - name: pytest
-                    if: ${{ !startsWith(matrix.target, 'aarch64') }}
+                    if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
+                    uses: addnab/docker-run-action@v3
+                    with:
+                      image: alpine:latest
+                      options: -v ${{ github.workspace }}:/io -w /io
+                      run: |
+                        set -e
+                        apk add py3-pip py3-virtualenv
+                        python3 -m virtualenv .venv
+                        source .venv/bin/activate
+                        pip install example --no-index --find-links dist --force-reinstall
+                        pip install pytest
+                        pytest
+                  - name: pytest
+                    if: ${{ !startsWith(matrix.platform.target, 'x86') }}
+                    uses: uraimo/run-on-arch-action@v2
+                    with:
+                      arch: ${{ matrix.platform.target }}
+                      distro: alpine_latest
+                      githubToken: ${{ github.token }}
+                      install: |
+                        apk add py3-virtualenv
+                      run: |
+                        set -e
+                        python3 -m virtualenv .venv
+                        source .venv/bin/activate
+                        pip install pytest
+                        pip install example --find-links dist --force-reinstall
+                        pytest
+
+              windows:
+                runs-on: ${{ matrix.platform.runner }}
+                strategy:
+                  matrix:
+                    platform:
+                      - runner: windows-latest
+                        target: x64
+                      - runner: windows-latest
+                        target: x86
+                steps:
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
+                    with:
+                      python-version: 3.x
+                      architecture: ${{ matrix.platform.target }}
+                  - name: Build wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist --find-interpreter
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-windows-${{ matrix.platform.target }}
+                      path: dist
+                  - name: pytest
+                    if: ${{ !startsWith(matrix.platform.target, 'aarch64') }}
                     shell: bash
                     run: |
                       set -e
+                      python3 -m venv .venv
+                      source .venv/Scripts/activate
                       pip install example --find-links dist --force-reinstall
                       pip install pytest
                       pytest
 
               macos:
-                runs-on: macos-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x86_64, aarch64]
+                    platform:
+                      - runner: macos-13
+                        target: x86_64
+                      - runner: macos-14
+                        target: aarch64
                 steps:
-                  - uses: actions/checkout@v3
-                  - uses: actions/setup-python@v4
+                  - uses: actions/checkout@v4
+                  - uses: actions/setup-python@v5
                     with:
-                      python-version: '3.10'
+                      python-version: 3.x
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist --find-interpreter
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-macos-${{ matrix.platform.target }}
                       path: dist
                   - name: pytest
-                    if: ${{ !startsWith(matrix.target, 'aarch64') }}
-                    shell: bash
                     run: |
                       set -e
+                      python3 -m venv .venv
+                      source .venv/bin/activate
                       pip install example --find-links dist --force-reinstall
                       pip install pytest
                       pytest
@@ -909,36 +1516,45 @@ mod tests {
               sdist:
                 runs-on: ubuntu-latest
                 steps:
-                  - uses: actions/checkout@v3
+                  - uses: actions/checkout@v4
                   - name: Build sdist
                     uses: PyO3/maturin-action@v1
                     with:
                       command: sdist
                       args: --out dist
                   - name: Upload sdist
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-sdist
                       path: dist
 
               release:
                 name: Release
                 runs-on: ubuntu-latest
-                if: "startsWith(github.ref, 'refs/tags/')"
-                needs: [linux, windows, macos, sdist]
+                if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+                needs: [linux, musllinux, windows, macos, sdist]
+                permissions:
+                  # Use to sign the release artifacts
+                  id-token: write
+                  # Used to upload release artifacts
+                  contents: write
+                  # Used to generate artifact attestation
+                  attestations: write
                 steps:
-                  - uses: actions/download-artifact@v3
+                  - uses: actions/download-artifact@v4
+                  - name: Generate artifact attestation
+                    uses: actions/attest-build-provenance@v2
                     with:
-                      name: wheels
+                      subject-path: 'wheels-*/*'
                   - name: Publish to PyPI
+                    if: ${{ startsWith(github.ref, 'refs/tags/') }}
                     uses: PyO3/maturin-action@v1
                     env:
                       MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
                     with:
                       command: upload
-                      args: --non-interactive --skip-existing *
-        "#};
-        assert_eq!(conf, expected.trim());
+                      args: --non-interactive --skip-existing wheels-*/*"#]];
+        expected.assert_eq(&conf);
     }
 
     #[test]
@@ -950,7 +1566,7 @@ mod tests {
             .skip(5)
             .collect::<Vec<_>>()
             .join("\n");
-        let expected = indoc! {r#"
+        let expected = expect![[r#"
             name: CI
 
             on:
@@ -968,95 +1584,152 @@ mod tests {
 
             jobs:
               linux:
-                runs-on: ubuntu-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x86_64, x86, aarch64, armv7, s390x, ppc64le]
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                      - runner: ubuntu-22.04
+                        target: s390x
+                      - runner: ubuntu-22.04
+                        target: ppc64le
                 steps:
-                  - uses: actions/checkout@v3
+                  - uses: actions/checkout@v4
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                       manylinux: auto
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-linux-${{ matrix.platform.target }}
+                      path: dist
+
+              musllinux:
+                runs-on: ${{ matrix.platform.runner }}
+                strategy:
+                  matrix:
+                    platform:
+                      - runner: ubuntu-22.04
+                        target: x86_64
+                      - runner: ubuntu-22.04
+                        target: x86
+                      - runner: ubuntu-22.04
+                        target: aarch64
+                      - runner: ubuntu-22.04
+                        target: armv7
+                steps:
+                  - uses: actions/checkout@v4
+                  - name: Build wheels
+                    uses: PyO3/maturin-action@v1
+                    with:
+                      target: ${{ matrix.platform.target }}
+                      args: --release --out dist
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+                      manylinux: musllinux_1_2
+                  - name: Upload wheels
+                    uses: actions/upload-artifact@v4
+                    with:
+                      name: wheels-musllinux-${{ matrix.platform.target }}
                       path: dist
 
               windows:
-                runs-on: windows-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x64, x86]
+                    platform:
+                      - runner: windows-latest
+                        target: x64
+                      - runner: windows-latest
+                        target: x86
                 steps:
-                  - uses: actions/checkout@v3
+                  - uses: actions/checkout@v4
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-windows-${{ matrix.platform.target }}
                       path: dist
 
               macos:
-                runs-on: macos-latest
+                runs-on: ${{ matrix.platform.runner }}
                 strategy:
                   matrix:
-                    target: [x86_64, aarch64]
+                    platform:
+                      - runner: macos-13
+                        target: x86_64
+                      - runner: macos-14
+                        target: aarch64
                 steps:
-                  - uses: actions/checkout@v3
+                  - uses: actions/checkout@v4
                   - name: Build wheels
                     uses: PyO3/maturin-action@v1
                     with:
-                      target: ${{ matrix.target }}
+                      target: ${{ matrix.platform.target }}
                       args: --release --out dist
-                      sccache: 'true'
+                      sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
                   - name: Upload wheels
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-macos-${{ matrix.platform.target }}
                       path: dist
 
               sdist:
                 runs-on: ubuntu-latest
                 steps:
-                  - uses: actions/checkout@v3
+                  - uses: actions/checkout@v4
                   - name: Build sdist
                     uses: PyO3/maturin-action@v1
                     with:
                       command: sdist
                       args: --out dist
                   - name: Upload sdist
-                    uses: actions/upload-artifact@v3
+                    uses: actions/upload-artifact@v4
                     with:
-                      name: wheels
+                      name: wheels-sdist
                       path: dist
 
               release:
                 name: Release
                 runs-on: ubuntu-latest
-                if: "startsWith(github.ref, 'refs/tags/')"
-                needs: [linux, windows, macos, sdist]
+                if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+                needs: [linux, musllinux, windows, macos, sdist]
+                permissions:
+                  # Use to sign the release artifacts
+                  id-token: write
+                  # Used to upload release artifacts
+                  contents: write
+                  # Used to generate artifact attestation
+                  attestations: write
                 steps:
-                  - uses: actions/download-artifact@v3
+                  - uses: actions/download-artifact@v4
+                  - name: Generate artifact attestation
+                    uses: actions/attest-build-provenance@v2
                     with:
-                      name: wheels
+                      subject-path: 'wheels-*/*'
                   - name: Publish to PyPI
+                    if: ${{ startsWith(github.ref, 'refs/tags/') }}
                     uses: PyO3/maturin-action@v1
                     env:
                       MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
                     with:
                       command: upload
-                      args: --non-interactive --skip-existing *
-        "#};
-        assert_eq!(conf, expected.trim());
+                      args: --non-interactive --skip-existing wheels-*/*"#]];
+        expected.assert_eq(&conf);
     }
 }

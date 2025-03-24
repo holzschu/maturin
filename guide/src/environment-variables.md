@@ -4,6 +4,7 @@ Maturin reads a number of environment variables which you can use to configure t
 Here is a list of all environment variables that are read by maturin:
 
 ## Cargo environment variables
+
 See [environment variables Cargo reads](https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-reads)
 
 ## Python environment variables
@@ -14,6 +15,7 @@ See [environment variables Cargo reads](https://doc.rust-lang.org/cargo/referenc
 * `_PYTHON_SYSCONFIGDATA_NAME`: Name of a `sysconfigdata*.py` file
 * `MATURIN_PYPI_TOKEN`: PyPI token for uploading wheels
 * `MATURIN_PASSWORD`: PyPI password for uploading wheels
+* `MATURIN_PEP517_USE_BASE_PYTHON`: Use base Python executable instead of venv Python executable in PEP 517 build to avoid unnecessary rebuilds, should not be set when the sdist build requires packages installed in venv.
 
 ## `pyo3` environment variables
 
@@ -31,5 +33,7 @@ See [environment variables Cargo reads](https://doc.rust-lang.org/cargo/referenc
 * `MACOSX_DEPLOYMENT_TARGET`: The minimum macOS version to target
 * `SOURCE_DATE_EPOCH`: The time to use for the timestamp in the wheel metadata
 * `MATURIN_EMSCRIPTEN_VERSION`: The version of emscripten to use for emscripten builds
+* `MATURIN_NO_MISSING_BUILD_BACKEND_WARNING`: Suppress missing build backend warning
+* `MATURIN_USE_XWIN`: Set to `1` to force to use `xwin` for cross compiling even on Windows that supports native compilation
 * `TARGET_SYSROOT`: The sysroot to use for auditwheel wheel when cross compiling
 * `ARCHFLAGS`: Flags to control the architecture of the build on macOS, for example you can use `ARCHFLAGS="-arch x86_64 -arch arm64"` to build universal2 wheels

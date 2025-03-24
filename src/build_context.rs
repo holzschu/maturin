@@ -1,4 +1,4 @@
-use crate::auditwheel::{get_policy_and_libs, patchelf, relpath};
+use crate::auditwheel::{get_policy_and_libs, patchelf, relpath, AuditWheelMode};
 use crate::auditwheel::{PlatformTag, Policy};
 use crate::build_options::CargoOptions;
 use crate::compile::{warn_missing_py_init, CompileTarget};
@@ -7,14 +7,14 @@ use crate::module_writer::{
     write_uniffi_module, write_wasm_launcher, WheelWriter,
 };
 use crate::project_layout::ProjectLayout;
-use crate::python_interpreter::InterpreterKind;
 use crate::source_distribution::source_distribution;
 use crate::target::{Arch, Os};
 use crate::{
-    compile, pyproject_toml::Format, BuildArtifact, Metadata21, ModuleWriter, PyProjectToml,
-    PythonInterpreter, Target,
+    compile, pyproject_toml::Format, BridgeModel, BuildArtifact, Metadata24, ModuleWriter,
+    PyProjectToml, PythonInterpreter, Target,
 };
 use anyhow::{anyhow, bail, Context, Result};
+use cargo_metadata::CrateType;
 use cargo_metadata::Metadata;
 use fs_err as fs;
 use ignore::overrides::{Override, OverrideBuilder};
@@ -24,84 +24,27 @@ use normpath::PathExt;
 use pep508_rs::Requirement;
 use platform_info::*;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::fmt::{Display, Formatter};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-
-/// The way the rust code is used in the wheel
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BridgeModel {
-    /// A rust binary to be shipped a python package
-    /// The String is the name of the bindings
-    /// providing crate, e.g. pyo3, the number is the minimum minor python version
-    Bin(Option<(String, usize)>),
-    /// A native module with pyo3 or rust-cpython bindings. The String is the name of the bindings
-    /// providing crate, e.g. pyo3, the number is the minimum minor python version
-    Bindings(String, usize),
-    /// `Bindings`, but specifically for pyo3 with feature flags that allow building a single wheel
-    /// for all cpython versions (pypy & graalpy still need multiple versions).
-    /// The numbers are the minimum major and minor version
-    BindingsAbi3(u8, u8),
-    /// A native module with c bindings, i.e. `#[no_mangle] extern "C" <some item>`
-    Cffi,
-    /// A native module generated from uniffi
-    UniFfi,
-}
-
-impl BridgeModel {
-    /// Returns the name of the bindings crate
-    pub fn unwrap_bindings(&self) -> &str {
-        match self {
-            BridgeModel::Bindings(value, _) => value,
-            _ => panic!("Expected Bindings"),
-        }
-    }
-
-    /// Test whether this is using a specific bindings crate
-    pub fn is_bindings(&self, name: &str) -> bool {
-        match self {
-            BridgeModel::Bin(Some((value, _))) => value == name,
-            BridgeModel::Bindings(value, _) => value == name,
-            _ => false,
-        }
-    }
-
-    /// Test whether this is bin bindings
-    pub fn is_bin(&self) -> bool {
-        matches!(self, BridgeModel::Bin(_))
-    }
-}
-
-impl Display for BridgeModel {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BridgeModel::Bin(Some((name, _))) => write!(f, "{name} bin"),
-            BridgeModel::Bin(None) => write!(f, "bin"),
-            BridgeModel::Bindings(name, _) => write!(f, "{name}"),
-            BridgeModel::BindingsAbi3(..) => write!(f, "pyo3"),
-            BridgeModel::Cffi => write!(f, "cffi"),
-            BridgeModel::UniFfi => write!(f, "uniffi"),
-        }
-    }
-}
+use tracing::instrument;
 
 /// Insert wasm launcher scripts as entrypoints and the wasmtime dependency
 fn bin_wasi_helper(
     artifacts_and_files: &[(&BuildArtifact, String)],
-    mut metadata21: Metadata21,
-) -> Result<Metadata21> {
+    mut metadata24: Metadata24,
+) -> Result<Metadata24> {
     eprintln!("⚠️  Warning: wasi support is experimental");
     // escaped can contain [\w\d.], but i don't know how we'd handle dots correctly here
-    if metadata21.get_distribution_escaped().contains('.') {
+    if metadata24.get_distribution_escaped().contains('.') {
         bail!(
             "Can't build wasm wheel if there is a dot in the name ('{}')",
-            metadata21.get_distribution_escaped()
+            metadata24.get_distribution_escaped()
         )
     }
-    if !metadata21.entry_points.is_empty() {
+    if !metadata24.entry_points.is_empty() {
         bail!("You can't define entrypoints yourself for a binary project");
     }
 
@@ -114,29 +57,29 @@ fn bin_wasi_helper(
             base_name.to_string(),
             format!(
                 "{}.{}:main",
-                metadata21.get_distribution_escaped(),
+                metadata24.get_distribution_escaped(),
                 base_name.replace('-', "_")
             ),
         );
     }
 
-    metadata21
+    metadata24
         .entry_points
         .insert("console_scripts".to_string(), console_scripts);
 
     // Add our wasmtime default version if the user didn't provide one
-    if !metadata21
+    if !metadata24
         .requires_dist
         .iter()
-        .any(|requirement| requirement.name == "wasmtime")
+        .any(|requirement| requirement.name.as_ref() == "wasmtime")
     {
         // Having the wasmtime version hardcoded is not ideal, it's easy enough to overwrite
-        metadata21
+        metadata24
             .requires_dist
             .push(Requirement::from_str("wasmtime>=11.0.0,<12.0.0").unwrap());
     }
 
-    Ok(metadata21)
+    Ok(metadata24)
 }
 
 /// Contains all the metadata required to build the crate
@@ -152,13 +95,13 @@ pub struct BuildContext {
     pub pyproject_toml_path: PathBuf,
     /// Parsed pyproject.toml if any
     pub pyproject_toml: Option<PyProjectToml>,
-    /// Python Package Metadata 2.1
-    pub metadata21: Metadata21,
+    /// Python Package Metadata 2.3
+    pub metadata24: Metadata24,
     /// The name of the crate
     pub crate_name: String,
     /// The name of the module can be distinct from the package name, mostly
     /// because package names normally contain minuses while module names
-    /// have underscores. The package name is part of metadata21
+    /// have underscores. The package name is part of metadata24
     pub module_name: String,
     /// The path to the Cargo.toml. Required for the cargo invocations
     pub manifest_path: PathBuf,
@@ -171,8 +114,8 @@ pub struct BuildContext {
     pub release: bool,
     /// Strip the library for minimum file size
     pub strip: bool,
-    /// Skip checking the linked libraries for manylinux/musllinux compliance
-    pub skip_auditwheel: bool,
+    /// Checking the linked libraries for manylinux/musllinux compliance
+    pub auditwheel: AuditWheelMode,
     /// When compiling for manylinux, use zig as linker to ensure glibc version compliance
     #[cfg(feature = "zig")]
     pub zig: bool,
@@ -199,6 +142,7 @@ pub type BuiltWheelMetadata = (PathBuf, String);
 impl BuildContext {
     /// Checks which kind of bindings we have (pyo3/rust-cypthon or cffi or bin) and calls the
     /// correct builder.
+    #[instrument(skip_all)]
     pub fn build_wheels(&self) -> Result<Vec<BuiltWheelMetadata>> {
         use itertools::Itertools;
 
@@ -208,46 +152,43 @@ impl BuildContext {
         let wheels = match self.bridge() {
             BridgeModel::Bin(None) => self.build_bin_wheel(None)?,
             BridgeModel::Bin(Some(..)) => self.build_bin_wheels(&self.interpreter)?,
-            BridgeModel::Bindings(..) => self.build_binding_wheels(&self.interpreter)?,
-            BridgeModel::BindingsAbi3(major, minor) => {
-                let abi3_interps: Vec<_> = self
-                    .interpreter
-                    .iter()
-                    .filter(|interp| interp.has_stable_api())
-                    .cloned()
-                    .collect();
-                let non_abi3_interps: Vec<_> = self
-                    .interpreter
-                    .iter()
-                    .filter(|interp| !interp.has_stable_api())
-                    .cloned()
-                    .collect();
-                let mut built_wheels = Vec::new();
-                if !abi3_interps.is_empty() {
-                    built_wheels.extend(self.build_binding_wheel_abi3(
-                        &abi3_interps,
-                        *major,
-                        *minor,
-                    )?);
-                }
-                if !non_abi3_interps.is_empty() {
-                    let interp_names: HashSet<_> = non_abi3_interps
+            BridgeModel::PyO3(crate::PyO3 { abi3, .. }) => match abi3 {
+                Some((major, minor)) => {
+                    let abi3_interps: Vec<_> = self
+                        .interpreter
                         .iter()
-                        .map(|interp| match interp.interpreter_kind {
-                            InterpreterKind::CPython | InterpreterKind::GraalPy => {
-                                interp.implementation_name.to_string()
-                            }
-                            InterpreterKind::PyPy => "PyPy".to_string(),
-                        })
+                        .filter(|interp| interp.has_stable_api())
+                        .cloned()
                         .collect();
-                    eprintln!(
-                        "⚠️ Warning: {} does not yet support abi3 so the build artifacts will be version-specific.",
-                        interp_names.iter().join(", ")
-                    );
-                    built_wheels.extend(self.build_binding_wheels(&non_abi3_interps)?);
+                    let non_abi3_interps: Vec<_> = self
+                        .interpreter
+                        .iter()
+                        .filter(|interp| !interp.has_stable_api())
+                        .cloned()
+                        .collect();
+                    let mut built_wheels = Vec::new();
+                    if !abi3_interps.is_empty() {
+                        built_wheels.extend(self.build_binding_wheel_abi3(
+                            &abi3_interps,
+                            *major,
+                            *minor,
+                        )?);
+                    }
+                    if !non_abi3_interps.is_empty() {
+                        let interp_names: HashSet<_> = non_abi3_interps
+                            .iter()
+                            .map(|interp| interp.to_string())
+                            .collect();
+                        eprintln!(
+                                "⚠️ Warning: {} does not yet support abi3 so the build artifacts will be version-specific.",
+                                interp_names.iter().join(", ")
+                            );
+                        built_wheels.extend(self.build_binding_wheels(&non_abi3_interps)?);
+                    }
+                    built_wheels
                 }
-                built_wheels
-            }
+                None => self.build_binding_wheels(&self.interpreter)?,
+            },
             BridgeModel::Cffi => self.build_cffi_wheel()?,
             BridgeModel::UniFfi => self.build_uniffi_wheel()?,
         };
@@ -283,7 +224,7 @@ impl BuildContext {
         platform_tag: &[PlatformTag],
         python_interpreter: Option<&PythonInterpreter>,
     ) -> Result<(Policy, Vec<Library>)> {
-        if self.skip_auditwheel {
+        if matches!(self.auditwheel, AuditWheelMode::Skip) {
             return Ok((Policy::default(), Vec::new()));
         }
 
@@ -323,7 +264,7 @@ impl BuildContext {
             );
         }
 
-        let tag = others.get(0).or_else(|| musllinux.get(0)).copied();
+        let tag = others.first().or_else(|| musllinux.first()).copied();
         get_policy_and_libs(artifact, tag, &self.target, allow_linking_libpython)
     }
 
@@ -367,6 +308,18 @@ impl BuildContext {
             return Ok(());
         }
 
+        if matches!(self.auditwheel, AuditWheelMode::Check) {
+            eprintln!("🖨️ Your library is not manylinux/musllinux compliant because it requires copying the following libraries:");
+            for lib in ext_libs.iter().flatten() {
+                if let Some(path) = lib.realpath.as_ref() {
+                    eprintln!("    {} => {}", lib.name, path.display())
+                } else {
+                    eprintln!("    {} => not found", lib.name)
+                };
+            }
+            bail!("Can not repair the wheel because `--auditwheel=check` is specified, re-run with `--auditwheel=repair` to copy the libraries.");
+        }
+
         patchelf::verify_patchelf()?;
 
         // Put external libs to ${module_name}.libs directory
@@ -382,7 +335,7 @@ impl BuildContext {
         writer.add_directory(&libs_dir)?;
 
         let temp_dir = tempfile::tempdir()?;
-        let mut soname_map = HashMap::new();
+        let mut soname_map = BTreeMap::new();
         let mut libs_copied = HashSet::new();
         for lib in ext_libs.iter().flatten() {
             let lib_path = lib.realpath.clone().with_context(|| {
@@ -465,13 +418,25 @@ impl BuildContext {
             eprintln!("    {}", lib_path.display());
         }
 
-        // Currently artifact .so file always resides at ${module_name}/${module_name}.so
-        let artifact_dir = Path::new(&self.module_name);
+        let artifact_dir = match self.bridge() {
+            // cffi bindings that contains '.' in the module name will be split into directories
+            BridgeModel::Cffi => self.module_name.split(".").collect::<PathBuf>(),
+            // For namespace packages the modules the modules resides resides at ${module_name}.so
+            // where periods are replaced with slashes so for example my.namespace.module would reside
+            // at my/namespace/module.so
+            _ if self.module_name.contains(".") => {
+                let mut path = self.module_name.split(".").collect::<PathBuf>();
+                path.pop();
+                path
+            }
+            // For other bindings artifact .so file usually resides at ${module_name}/${module_name}.so
+            _ => PathBuf::from(&self.module_name),
+        };
         for artifact in artifacts {
             let mut new_rpaths = patchelf::get_rpath(&artifact.path)?;
             // TODO: clean existing rpath entries if it's not pointed to a location within the wheel
             // See https://github.com/pypa/auditwheel/blob/353c24250d66951d5ac7e60b97471a6da76c123f/src/auditwheel/repair.py#L160
-            let new_rpath = Path::new("$ORIGIN").join(relpath(&libs_dir, artifact_dir));
+            let new_rpath = Path::new("$ORIGIN").join(relpath(&libs_dir, &artifact_dir));
             new_rpaths.push(new_rpath.to_str().unwrap().to_string());
             let new_rpath = new_rpaths.join(":");
             patchelf::set_rpath(&artifact.path, &new_rpath)?;
@@ -481,39 +446,46 @@ impl BuildContext {
 
     fn add_pth(&self, writer: &mut WheelWriter) -> Result<()> {
         if self.editable {
-            writer.add_pth(&self.project_layout, &self.metadata21)?;
+            writer.add_pth(&self.project_layout, &self.metadata24)?;
         }
         Ok(())
     }
 
-    fn excludes(&self, format: Format) -> Result<Option<Override>> {
+    fn excludes(&self, format: Format) -> Result<Override> {
+        let project_dir = match self.pyproject_toml_path.normalize() {
+            Ok(pyproject_toml_path) => pyproject_toml_path.into_path_buf(),
+            Err(_) => self.manifest_path.normalize()?.into_path_buf(),
+        };
+        let mut excludes = OverrideBuilder::new(project_dir.parent().unwrap());
         if let Some(pyproject) = self.pyproject_toml.as_ref() {
-            let pyproject_dir = self
-                .pyproject_toml_path
-                .normalize()
-                .with_context(|| {
-                    format!(
-                        "failed to normalize path `{}`",
-                        self.pyproject_toml_path.display()
-                    )
-                })?
-                .into_path_buf();
             if let Some(glob_patterns) = &pyproject.exclude() {
-                let mut excludes = OverrideBuilder::new(pyproject_dir.parent().unwrap());
                 for glob in glob_patterns
                     .iter()
                     .filter_map(|glob_pattern| glob_pattern.targets(format))
                 {
                     excludes.add(glob)?;
                 }
-                return Ok(Some(excludes.build()?));
             }
         }
-        Ok(None)
+        // Ignore sdist output files so that we don't include them in the sdist
+        if matches!(format, Format::Sdist) {
+            let glob_pattern = format!(
+                "{}{}{}-*.tar.gz",
+                self.out.display(),
+                std::path::MAIN_SEPARATOR,
+                &self.metadata24.get_distribution_escaped(),
+            );
+            excludes.add(&glob_pattern)?;
+        }
+        Ok(excludes.build()?)
     }
 
     /// Returns the platform part of the tag for the wheel name
     pub fn get_platform_tag(&self, platform_tags: &[PlatformTag]) -> Result<String> {
+        if let Ok(host_platform) = env::var("_PYTHON_HOST_PLATFORM") {
+            return Ok(host_platform.replace(['.', '-'], "_"));
+        }
+
         let target = &self.target;
         let tag = match (&target.target_os(), &target.target_arch()) {
             // Windows
@@ -600,7 +572,7 @@ impl BuildContext {
 
                 let mut os = target.target_os().to_string().to_ascii_lowercase();
                 // See https://github.com/python/cpython/blob/46c8d915715aa2bd4d697482aa051fe974d440e1/Lib/sysconfig.py#L722-L730
-                if os.starts_with("sunos") {
+                if target.target_os() == Os::Solaris || target.target_os() == Os::Illumos {
                     // Solaris / Illumos
                     if let Some((major, other)) = release.split_once('_') {
                         let major_ver: u64 = major.parse().context("illumos major version is not a number")?;
@@ -656,7 +628,7 @@ impl BuildContext {
         let mut writer = WheelWriter::new(
             &tag,
             &self.out,
-            &self.metadata21,
+            &self.metadata24,
             &[tag.clone()],
             self.excludes(Format::Wheel)?,
         )?;
@@ -675,7 +647,11 @@ impl BuildContext {
         .context("Failed to add the files to the wheel")?;
 
         self.add_pth(&mut writer)?;
-        add_data(&mut writer, self.project_layout.data.as_deref())?;
+        add_data(
+            &mut writer,
+            &self.metadata24,
+            self.project_layout.data.as_deref(),
+        )?;
         let wheel_path = writer.finish()?;
         Ok((wheel_path, format!("cp{major}{min_minor}")))
     }
@@ -691,7 +667,7 @@ impl BuildContext {
         let mut wheels = Vec::new();
         // On windows, we have picked an interpreter to set the location of python.lib,
         // otherwise it's none
-        let python_interpreter = interpreters.get(0);
+        let python_interpreter = interpreters.first();
         let artifact = self.compile_cdylib(
             python_interpreter,
             Some(&self.project_layout.extension_name),
@@ -734,7 +710,7 @@ impl BuildContext {
         let mut writer = WheelWriter::new(
             &tag,
             &self.out,
-            &self.metadata21,
+            &self.metadata24,
             &[tag.clone()],
             self.excludes(Format::Wheel)?,
         )?;
@@ -753,7 +729,11 @@ impl BuildContext {
         .context("Failed to add the files to the wheel")?;
 
         self.add_pth(&mut writer)?;
-        add_data(&mut writer, self.project_layout.data.as_deref())?;
+        add_data(
+            &mut writer,
+            &self.metadata24,
+            self.project_layout.data.as_deref(),
+        )?;
         let wheel_path = writer.finish()?;
         Ok((
             wheel_path,
@@ -819,10 +799,10 @@ impl BuildContext {
             .context("Failed to build a native library through cargo")?;
         let error_msg = "Cargo didn't build a cdylib. Did you miss crate-type = [\"cdylib\"] \
                  in the lib section of your Cargo.toml?";
-        let artifacts = artifacts.get(0).context(error_msg)?;
+        let artifacts = artifacts.first().context(error_msg)?;
 
         let mut artifact = artifacts
-            .get("cdylib")
+            .get(&CrateType::CDyLib)
             .cloned()
             .ok_or_else(|| anyhow!(error_msg,))?;
 
@@ -832,7 +812,7 @@ impl BuildContext {
             let _ = warn_missing_py_init(&artifact.path, extension_name);
         }
 
-        if self.editable || self.skip_auditwheel {
+        if self.editable || matches!(self.auditwheel, AuditWheelMode::Skip) {
             return Ok(artifact);
         }
         // auditwheel repair will edit the file, so we need to copy it to avoid errors in reruns
@@ -856,7 +836,7 @@ impl BuildContext {
         let mut writer = WheelWriter::new(
             &tag,
             &self.out,
-            &self.metadata21,
+            &self.metadata24,
             &tags,
             self.excludes(Format::Wheel)?,
         )?;
@@ -864,6 +844,7 @@ impl BuildContext {
 
         write_cffi_module(
             &mut writer,
+            &self.target,
             &self.project_layout,
             self.manifest_path.parent().unwrap(),
             &self.target_dir,
@@ -875,7 +856,11 @@ impl BuildContext {
         )?;
 
         self.add_pth(&mut writer)?;
-        add_data(&mut writer, self.project_layout.data.as_deref())?;
+        add_data(
+            &mut writer,
+            &self.metadata24,
+            self.project_layout.data.as_deref(),
+        )?;
         let wheel_path = writer.finish()?;
         Ok((wheel_path, "py3".to_string()))
     }
@@ -894,10 +879,10 @@ impl BuildContext {
 
         // Warn if cffi isn't specified in the requirements
         if !self
-            .metadata21
+            .metadata24
             .requires_dist
             .iter()
-            .any(|requirement| requirement.name == "cffi")
+            .any(|requirement| requirement.name.as_ref() == "cffi")
         {
             eprintln!(
                 "⚠️  Warning: missing cffi package dependency, please add it to pyproject.toml. \
@@ -922,7 +907,7 @@ impl BuildContext {
         let mut writer = WheelWriter::new(
             &tag,
             &self.out,
-            &self.metadata21,
+            &self.metadata24,
             &tags,
             self.excludes(Format::Wheel)?,
         )?;
@@ -941,7 +926,11 @@ impl BuildContext {
         )?;
 
         self.add_pth(&mut writer)?;
-        add_data(&mut writer, self.project_layout.data.as_deref())?;
+        add_data(
+            &mut writer,
+            &self.metadata24,
+            self.project_layout.data.as_deref(),
+        )?;
         let wheel_path = writer.finish()?;
         Ok((wheel_path, "py3".to_string()))
     }
@@ -980,7 +969,7 @@ impl BuildContext {
             _ => unreachable!(),
         };
 
-        if !self.metadata21.scripts.is_empty() {
+        if !self.metadata24.scripts.is_empty() {
             bail!("Defining scripts and working with a binary doesn't mix well");
         }
 
@@ -1007,16 +996,16 @@ impl BuildContext {
             artifacts_and_files.push((artifact, bin_name))
         }
 
-        let metadata21 = if self.target.is_wasi() {
-            bin_wasi_helper(&artifacts_and_files, self.metadata21.clone())?
+        let metadata24 = if self.target.is_wasi() {
+            bin_wasi_helper(&artifacts_and_files, self.metadata24.clone())?
         } else {
-            self.metadata21.clone()
+            self.metadata24.clone()
         };
 
         let mut writer = WheelWriter::new(
             &tag,
             &self.out,
-            &metadata21,
+            &metadata24,
             &tags,
             self.excludes(Format::Wheel)?,
         )?;
@@ -1038,15 +1027,19 @@ impl BuildContext {
         let mut artifacts_ref = Vec::with_capacity(artifacts.len());
         for (artifact, bin_name) in &artifacts_and_files {
             artifacts_ref.push(*artifact);
-            write_bin(&mut writer, &artifact.path, &self.metadata21, bin_name)?;
+            write_bin(&mut writer, &artifact.path, &self.metadata24, bin_name)?;
             if self.target.is_wasi() {
-                write_wasm_launcher(&mut writer, &self.metadata21, bin_name)?;
+                write_wasm_launcher(&mut writer, &self.metadata24, bin_name)?;
             }
         }
         self.add_external_libs(&mut writer, &artifacts_ref, ext_libs)?;
 
         self.add_pth(&mut writer)?;
-        add_data(&mut writer, self.project_layout.data.as_deref())?;
+        add_data(
+            &mut writer,
+            &self.metadata24,
+            self.project_layout.data.as_deref(),
+        )?;
         let wheel_path = writer.finish()?;
         Ok((wheel_path, "py3".to_string()))
     }
@@ -1070,7 +1063,7 @@ impl BuildContext {
         let mut artifact_paths = Vec::with_capacity(artifacts.len());
         for artifact in artifacts {
             let artifact = artifact
-                .get("bin")
+                .get(&CrateType::Bin)
                 .cloned()
                 .ok_or_else(|| anyhow!("Cargo didn't build a binary"))?;
 
@@ -1150,7 +1143,21 @@ fn macosx_deployment_target(
             arm64_ver = (major, minor);
         }
     }
-    Ok((x86_64_ver, arm64_ver))
+    Ok((
+        python_macosx_target_version(x86_64_ver),
+        python_macosx_target_version(arm64_ver),
+    ))
+}
+
+#[inline]
+fn python_macosx_target_version(version: (u16, u16)) -> (u16, u16) {
+    let (major, minor) = version;
+    if major >= 11 {
+        // pip only supports (major, 0) for macOS 11+
+        (major, 0)
+    } else {
+        (major, minor)
+    }
 }
 
 pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
@@ -1170,7 +1177,7 @@ pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
             let target_version = std::str::from_utf8(&output.stdout)
                 .unwrap()
                 .split('=')
-                .last()
+                .next_back()
                 .and_then(|v| v.trim().split_once('.'));
             if let Some((major, minor)) = target_version {
                 let major: u16 = major.parse().unwrap();
@@ -1210,7 +1217,10 @@ pub(crate) fn rustc_macosx_target_version(target: &str) -> (u16, u16) {
             .context("llvm-target is not a string")?;
         let triple = llvm_target.parse::<target_lexicon::Triple>();
         let (major, minor) = match triple.map(|t| t.operating_system) {
-            Ok(OperatingSystem::MacOSX { major, minor, .. }) => (major, minor),
+            Ok(
+                OperatingSystem::MacOSX(Some(deployment_target))
+                | OperatingSystem::Darwin(Some(deployment_target)),
+            ) => (deployment_target.major, u16::from(deployment_target.minor)),
             _ => fallback_version,
         };
         Ok((major, minor))
@@ -1229,19 +1239,16 @@ fn emscripten_version() -> Result<String> {
 }
 
 fn emcc_version() -> Result<String> {
-    use regex::bytes::Regex;
     use std::process::Command;
 
-    let emcc = Command::new("emcc")
-        .arg("--version")
+    let emcc = Command::new(if cfg!(windows) { "emcc.bat" } else { "emcc" })
+        .arg("-dumpversion")
         .output()
         .context("Failed to run emcc to get the version")?;
-    let pattern = Regex::new(r"^emcc .+? (\d+\.\d+\.\d+).*").unwrap();
-    let caps = pattern
-        .captures(&emcc.stdout)
-        .context("Failed to parse emcc version")?;
-    let version = caps.get(1).context("Failed to parse emcc version")?;
-    Ok(String::from_utf8(version.as_bytes().to_vec())?)
+    let ver = String::from_utf8(emcc.stdout)?;
+    let mut trimmed = ver.trim();
+    trimmed = trimmed.strip_suffix("-git").unwrap_or(trimmed);
+    Ok(trimmed.into())
 }
 
 #[cfg(test)]
@@ -1251,25 +1258,29 @@ mod test {
 
     #[test]
     fn test_macosx_deployment_target() {
+        let rustc_ver = rustc_version::version().unwrap();
+        let rustc_ver = (rustc_ver.major, rustc_ver.minor);
+        let x86_64_minor = if rustc_ver >= (1, 74) { 12 } else { 7 };
+        let universal2_minor = if rustc_ver >= (1, 74) { 12 } else { 9 };
         assert_eq!(
             macosx_deployment_target(None, false).unwrap(),
-            ((10, 7), (11, 0))
+            ((10, x86_64_minor), (11, 0))
         );
         assert_eq!(
             macosx_deployment_target(None, true).unwrap(),
-            ((10, 9), (11, 0))
+            ((10, universal2_minor), (11, 0))
         );
         assert_eq!(
             macosx_deployment_target(Some("10.6"), false).unwrap(),
-            ((10, 7), (11, 0))
+            ((10, x86_64_minor), (11, 0))
         );
         assert_eq!(
             macosx_deployment_target(Some("10.6"), true).unwrap(),
-            ((10, 9), (11, 0))
+            ((10, universal2_minor), (11, 0))
         );
         assert_eq!(
             macosx_deployment_target(Some("10.9"), false).unwrap(),
-            ((10, 9), (11, 0))
+            ((10, universal2_minor), (11, 0))
         );
         assert_eq!(
             macosx_deployment_target(Some("11.0.0"), false).unwrap(),
@@ -1277,7 +1288,7 @@ mod test {
         );
         assert_eq!(
             macosx_deployment_target(Some("11.1"), false).unwrap(),
-            ((11, 1), (11, 1))
+            ((11, 0), (11, 0))
         );
     }
 }

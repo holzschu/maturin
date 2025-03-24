@@ -5,7 +5,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maturin"
+description = "Build and publish crates with pyo3, cffi and uniffi bindings as well as rust binaries as python packages"
+authors = [{ name = "konstin", email = "konstin@mailbox.org" }]
+readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.7"
+license = {text = "MIT OR Apache-2.0"}
 classifiers = [
     "Topic :: Software Development :: Build Tools",
     "Programming Language :: Rust",
@@ -14,16 +18,12 @@ classifiers = [
 ]
 dependencies = ["tomli>=1.1.0 ; python_version<'3.11'"]
 dynamic = [
-    "authors",
-    "description",
-    "license",
-    "readme",
     "version"
 ]
 
 [project.optional-dependencies]
 zig = [
-    "ziglang~=0.10.0",
+    "ziglang>=0.10.0,<0.13.0",
 ]
 patchelf = [
     "patchelf",
@@ -35,11 +35,14 @@ Issues = "https://github.com/PyO3/maturin/issues"
 Documentation = "https://maturin.rs"
 Changelog = "https://maturin.rs/changelog.html"
 
+[tool.setuptools]
+packages = ["maturin"]
+
 [tool.maturin]
 bindings = "bin"
 
 [tool.black]
-target_version = ['py37']
+target-version = ['py37']
 extend-exclude = '''
 # Ignore cargo-generate templates
 ^/src/templates
